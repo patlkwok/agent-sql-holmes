@@ -25,6 +25,7 @@ from agent_sql_holmes.history_reset import (
 from agent_sql_holmes.local_settings import LocalSettingsStore
 from agent_sql_holmes.openrouter import OpenRouterModel, fetch_openrouter_models
 from agent_sql_holmes.puzzles.generator import build_puzzle
+from agent_sql_holmes.puzzles.validator import PuzzleValidationError
 from agent_sql_holmes.runs import (
     RunConflictError,
     RunNotFoundError,
@@ -136,6 +137,11 @@ async def _available_openrouter_models(api_key: str) -> tuple[OpenRouterModel, .
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail="The OpenRouter model list is temporarily unavailable",
         ) from exc
+
+
+def _model_is_eligible(model: OpenRouterModel) -> bool:
+    allowed_ids = settings.allowed_openrouter_model_ids
+    return model.tool_capable and (not allowed_ids or model.id in allowed_ids)
 
 
 def _launch_reference_agent(
@@ -286,7 +292,7 @@ async def reshuffle_game(request: Request) -> dict[str, object]:
                 ),
                 None,
             )
-            if selected_model is None or not selected_model.tool_capable:
+            if selected_model is None or not _model_is_eligible(selected_model):
                 raise HTTPException(
                     status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                     detail="The semantic-check model is unavailable or does not support tools",
@@ -298,7 +304,7 @@ async def reshuffle_game(request: Request) -> dict[str, object]:
                 next_game_id,
                 request.app.state.runtime_paths,
             )
-        except (FileExistsError, OSError, ValueError) as exc:
+        except (FileExistsError, OSError, PuzzleValidationError, ValueError) as exc:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail=f"Could not generate the next puzzle: {exc}",
@@ -353,7 +359,7 @@ async def start_agent_run(
         (model for model in available_models if model.id == model_id),
         None,
     )
-    if selected_model is None or not selected_model.tool_capable:
+    if selected_model is None or not _model_is_eligible(selected_model):
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="Select an available OpenRouter model that supports tools",
@@ -464,7 +470,7 @@ async def list_openrouter_models(request: Request) -> dict[str, object]:
             detail="Configure an OpenRouter API key first",
         )
     models = await _available_openrouter_models(api_key)
-    return {"models": [model.to_dict() for model in models]}
+    return {"models": [model.to_dict() for model in models if _model_is_eligible(model)]}
 
 
 @app.post("/api/settings/clear-history", tags=["settings"])

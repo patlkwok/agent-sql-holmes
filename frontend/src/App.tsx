@@ -26,6 +26,7 @@ type GameSummary = {
 type LeaderboardRow = {
   rank: number;
   identity: string;
+  configuration_id: string;
   successful_runs: number;
   total_runs: number;
   duration_ms: number;
@@ -52,7 +53,10 @@ type RunSummary = {
   started_at: string;
   completed_at: string | null;
   duration_ms: number | null;
+  stage_1_duration_ms: number | null;
+  stage_2_duration_ms: number | null;
   sql_calls: number;
+  sql_execution_ms: number;
   incorrect_attempts: number;
   total_tokens: number;
   cost_usd: string;
@@ -81,8 +85,11 @@ type RunSnapshot = {
   schema: Record<string, string[]>;
   metrics: {
     duration_ms: number;
+    stage_1_duration_ms: number | null;
+    stage_2_duration_ms: number | null;
     sql_calls: number;
     invalid_sql_calls: number;
+    sql_execution_ms: number;
     incorrect_attempts: number;
     model_requests: number;
     model_latency_ms: number;
@@ -208,7 +215,7 @@ function LeaderboardPreview({
             </thead>
             <tbody>
               {rows.slice(0, 8).map((row) => (
-                <tr key={row.identity}>
+                <tr key={row.configuration_id}>
                   <td>{row.rank}</td>
                   <td>{row.identity}</td>
                   <td>{formatDuration(row.duration_ms)}</td>
@@ -941,10 +948,28 @@ function HistoryPage({ closeHistory }: { closeHistory: () => void }) {
           </div>
           <div className="metric-strip">
             <span><strong>{formatDuration(selected.metrics.duration_ms)}</strong> time</span>
+            {selected.metrics.stage_1_duration_ms !== null && (
+              <span>
+                <strong>{formatDuration(selected.metrics.stage_1_duration_ms)}</strong> Stage 1
+              </span>
+            )}
+            {selected.metrics.stage_2_duration_ms !== null && (
+              <span>
+                <strong>{formatDuration(selected.metrics.stage_2_duration_ms)}</strong> Stage 2
+              </span>
+            )}
             <span><strong>{selected.metrics.sql_calls}</strong> SQL calls</span>
+            <span>
+              <strong>{selected.metrics.sql_execution_ms.toFixed(1)} ms</strong> SQL time
+            </span>
             <span><strong>{selected.metrics.incorrect_attempts}</strong> incorrect</span>
             {selected.participant_type === "agent" && (
-              <span><strong>{selected.metrics.total_tokens}</strong> tokens</span>
+              <>
+                <span><strong>{selected.metrics.total_tokens}</strong> tokens</span>
+                <span>
+                  <strong>${Number(selected.metrics.cost_usd).toFixed(4)}</strong> cost
+                </span>
+              </>
             )}
           </div>
           <div className="event-list">

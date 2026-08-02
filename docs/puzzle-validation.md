@@ -173,6 +173,12 @@ Validation rejects:
 - a suite whose normalized canonical SQL signatures collapse to one reusable
   strategy.
 
+For `standard-v1`, the runtime adjacent-game threshold requires a different
+normalized fingerprint. The deterministic game-ID family cycle additionally makes
+the adjacent family and canonical SQL signatures different. Broader distance and
+cross-family transfer checks remain release-suite checks rather than runtime
+reshuffle work.
+
 Cross-game tests remove literal values from canonical solutions and verify that a
 query shape from one family does not solve another family by simple substitution.
 

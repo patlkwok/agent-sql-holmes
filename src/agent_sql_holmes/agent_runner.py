@@ -6,14 +6,68 @@ from decimal import Decimal, InvalidOperation
 from typing import Any
 
 import httpx2
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from agent_sql_holmes.local_settings import LocalSettingsStore
 from agent_sql_holmes.openrouter import send_openrouter_chat
+from agent_sql_holmes.protocol import (
+    MAX_COMPLETION_TOKENS,
+    MAX_COST_USD,
+    MAX_MODEL_REQUESTS,
+    MAX_PROMPT_TOKENS,
+    MAX_TOTAL_TOKENS,
+)
 from agent_sql_holmes.runs import RunConflictError, RunService
 
-MAX_MODEL_REQUESTS = 24
-MAX_TOTAL_TOKENS = 100_000
-MAX_COST_USD = Decimal("10")
+
+class _ActionArguments(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+
+class _InspectSchemaArguments(_ActionArguments):
+    pass
+
+
+class _QueryArguments(_ActionArguments):
+    sql: str = Field(min_length=1, max_length=50_000)
+
+
+class _AnswerArguments(_ActionArguments):
+    person_id: int
+
+
+class _StatusArguments(_ActionArguments):
+    message: str = Field(min_length=1, max_length=240)
+
+
+class _FinishArguments(_ActionArguments):
+    reason: str | None = Field(default=None, max_length=200)
+
+
+_ACTION_ARGUMENT_MODELS: dict[str, type[_ActionArguments]] = {
+    "inspect_schema": _InspectSchemaArguments,
+    "query_sql": _QueryArguments,
+    "submit_stage_1": _AnswerArguments,
+    "submit_stage_2": _AnswerArguments,
+    "report_status": _StatusArguments,
+    "finish": _FinishArguments,
+}
+
+
+def validate_action_arguments(name: str, raw_arguments: str) -> dict[str, Any]:
+    model = _ACTION_ARGUMENT_MODELS.get(name)
+    if model is None:
+        raise ValueError("Unsupported tool action")
+    try:
+        value = json.loads(raw_arguments or "{}")
+    except json.JSONDecodeError as exc:
+        raise ValueError("Tool arguments are not valid JSON") from exc
+    if not isinstance(value, dict):
+        raise ValueError("Tool arguments must be a JSON object")
+    try:
+        return model.model_validate(value).model_dump(exclude_none=True)
+    except ValidationError as exc:
+        raise ValueError("Tool arguments do not match the action schema") from exc
 
 
 def _tools() -> list[dict[str, Any]]:
@@ -158,6 +212,8 @@ async def run_reference_agent(
             "content": (
                 "Stage 1 instructions:\n"
                 f"{initial['instructions']}\n\n"
+                "Current run budgets:\n"
+                f"{json.dumps(initial['limits'], sort_keys=True)}\n\n"
                 "Begin the investigation. Only Stage 1 is available."
             ),
         },
@@ -200,6 +256,12 @@ async def run_reference_agent(
             if current["metrics"]["total_tokens"] > MAX_TOTAL_TOKENS:
                 runs.fail_agent(run_id, "token_limit")
                 return
+            if current["metrics"]["prompt_tokens"] > MAX_PROMPT_TOKENS:
+                runs.fail_agent(run_id, "prompt_token_limit")
+                return
+            if current["metrics"]["completion_tokens"] > MAX_COMPLETION_TOKENS:
+                runs.fail_agent(run_id, "completion_token_limit")
+                return
             if cost > MAX_COST_USD:
                 runs.fail_agent(run_id, "cost_limit")
                 return
@@ -220,29 +282,37 @@ async def run_reference_agent(
                 continue
 
             try:
-                arguments_value = json.loads(call.arguments or "{}")
-                arguments = arguments_value if isinstance(arguments_value, dict) else {}
-            except json.JSONDecodeError:
-                arguments = {}
+                arguments = validate_action_arguments(call.name, call.arguments)
+            except ValueError as exc:
+                malformed_actions += 1
+                observation = {"accepted": False, "error": str(exc)}
+                runs.record_event(
+                    run_id,
+                    "agent_action_rejected",
+                    {"tool_name": call.name, "error": str(exc)},
+                )
+                messages.append(_tool_result_message(call.id, call.name, observation))
+                if malformed_actions >= 3:
+                    runs.fail_agent(run_id, "malformed_tool_actions")
+                    return
+                continue
             runs.record_event(
                 run_id,
                 "agent_action",
-                {"tool_name": call.name},
+                {"tool_name": call.name, "arguments": arguments},
             )
 
             if call.name == "inspect_schema":
                 schema = runs.snapshot(run_id)["schema"]
                 observation = {"schema": schema}
-            elif call.name == "query_sql" and isinstance(arguments.get("sql"), str):
+            elif call.name == "query_sql":
                 query_snapshot = runs.execute_sql(
                     run_id,
                     str(arguments["sql"]),
                     internal_agent=True,
                 )
                 observation = _latest_sql_payload(query_snapshot)
-            elif call.name in {"submit_stage_1", "submit_stage_2"} and isinstance(
-                arguments.get("person_id"), int
-            ):
+            elif call.name in {"submit_stage_1", "submit_stage_2"}:
                 expected_stage = 1 if call.name == "submit_stage_1" else 2
                 stage_before = int(runs.snapshot(run_id)["current_stage"])
                 if stage_before != expected_stage:
@@ -265,21 +335,14 @@ async def run_reference_agent(
                         observation["stage_2_instructions"] = answer.snapshot["instructions"]
                     if answer.completed:
                         return
-            elif call.name == "report_status" and isinstance(arguments.get("message"), str):
+            elif call.name == "report_status":
                 runs.report_status(run_id, str(arguments["message"]))
                 observation = {"accepted": True}
             elif call.name == "finish":
                 runs.fail_agent(run_id, "agent_finished_without_solution")
                 return
-            else:
-                malformed_actions += 1
-                observation = {
-                    "accepted": False,
-                    "error": "Malformed or unsupported tool action",
-                }
-                if malformed_actions >= 3:
-                    runs.fail_agent(run_id, "malformed_tool_actions")
-                    return
+            else:  # pragma: no cover - validated action names are exhaustive
+                raise AssertionError(f"Unhandled validated action: {call.name}")
 
             messages.append(_tool_result_message(call.id, call.name, observation))
         runs.fail_agent(run_id, "model_request_limit")

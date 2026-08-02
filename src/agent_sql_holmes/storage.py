@@ -16,6 +16,7 @@ class RuntimePaths:
     state_database: Path
     settings_file: Path
     openrouter_key_file: Path
+    active_game_file: Path
 
     @classmethod
     def from_root(cls, root: Path) -> RuntimePaths:
@@ -29,6 +30,7 @@ class RuntimePaths:
             state_database=resolved_root / "state" / "app.db",
             settings_file=resolved_root / "state" / "settings.json",
             openrouter_key_file=resolved_root / "state" / "openrouter.key",
+            active_game_file=resolved_root / "state" / "active_game.json",
         )
 
     def ensure_directories(self) -> None:

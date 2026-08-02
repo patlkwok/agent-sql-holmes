@@ -47,8 +47,8 @@ the hidden Stage 2 framing, answer, or instructions.
 ### Stage 2
 
 The revealed instructions direct a further investigation that identifies one unique
-Stage 2 person. For the first `witness-membership` family, the revealed package
-directs the investigator to query the Stage 1 person's interview record; the
+Stage 2 person. In every first-release family, the revealed package directs the
+investigator to query the Stage 1 person's interview record; the
 generated Stage 2 clue values remain in that transcript rather than being copied
 into the instruction prompt. The correct Stage 2 submission completes the run.
 
@@ -363,13 +363,15 @@ runtime/
   results/
     results.db
   state/
+    active_game.json
     app.db
 ```
 
 Puzzle databases are shared by all runs for their game revision. They are not
 copied per run. Evaluator-only manifests may be stored in the state database or a
 separate ignored private runtime path, but never in gameplay databases or frontend
-assets.
+assets. `active_game.json` is an atomically replaced commit pointer; a revision is
+not active until its database, manifest, and validation report are all installed.
 
 ### Local settings
 

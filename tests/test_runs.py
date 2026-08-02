@@ -187,6 +187,40 @@ def test_history_and_separate_leaderboards_include_saved_metrics(
     assert agent_board["rows"][0]["identity"] == "example/model"
     assert agent_board["rows"][0]["total_tokens"] == 123
     assert agent_board["rows"][0]["cost_usd"] == "0.0042"
+    agent_detail = runs.snapshot(agent["run_id"])
+    assert agent_detail["metrics"]["stage_1_duration_ms"] is not None
+    assert agent_detail["metrics"]["stage_2_duration_ms"] is not None
+    assert agent_detail["metrics"]["sql_execution_ms"] > 0
+    assert any(event["type"] == "sql_submitted" for event in agent_detail["events"])
+    with sqlite3.connect(games.paths.results_database) as connection:
+        metadata = connection.execute(
+            """
+            SELECT database_checksum, reference_agent_version, model_parameters_json
+            FROM runs WHERE run_id = ?
+            """,
+            (agent["run_id"],),
+        ).fetchone()
+    assert metadata is not None
+    assert metadata[0] == manifest.database_checksum
+    assert metadata[1] == "reference-agent-v1"
+    assert json.loads(metadata[2])["temperature"] == 0
+
+
+def test_terminal_run_rejects_a_changed_puzzle_database(
+    run_environment: tuple[RunService, GameRepository],
+) -> None:
+    runs, games = run_environment
+    manifest = games.active_manifest()
+    run = runs.create_run("human", display_name="Integrity Test")
+    runs.submit_answer(run["run_id"], manifest.stage_1_answer)
+    with games.paths.puzzle_database(manifest.game_id).open("ab") as puzzle_file:
+        puzzle_file.write(b"changed")
+
+    result = runs.submit_answer(run["run_id"], manifest.stage_2_answer)
+
+    assert result.completed is False
+    assert result.snapshot["status"] == "failed"
+    assert result.snapshot["termination_reason"] == "puzzle_integrity_error"
 
 
 def test_results_connections_are_explicitly_closed(

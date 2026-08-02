@@ -7,6 +7,8 @@ from pathlib import Path
 
 import pytest
 
+import agent_sql_holmes.puzzles.generator as generator_module
+from agent_sql_holmes.game_repository import GameRepository
 from agent_sql_holmes.puzzles.generator import build_puzzle, create_puzzle_database
 from agent_sql_holmes.puzzles.models import PuzzleManifest
 from agent_sql_holmes.puzzles.plans.witness_membership import generate_case
@@ -150,6 +152,9 @@ def test_build_puzzle_uses_private_underscore_named_files(tmp_path: Path) -> Non
     assert runtime_paths.puzzle_database(0).is_file()
     assert runtime_paths.game_manifest(0).is_file()
     assert runtime_paths.validation_report(0).is_file()
+    assert json.loads(runtime_paths.active_game_file.read_text(encoding="utf-8")) == {
+        "game_id": 0
+    }
     assert report.database_checksum == manifest.database_checksum
 
     private_manifest = json.loads(runtime_paths.game_manifest(0).read_text(encoding="utf-8"))
@@ -159,6 +164,54 @@ def test_build_puzzle_uses_private_underscore_named_files(tmp_path: Path) -> Non
 
     with pytest.raises(FileExistsError):
         build_puzzle(0, runtime_paths, seed="replacement-seed")
+
+
+def test_random_generation_retries_a_rejected_candidate(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    runtime_paths = RuntimePaths.from_root(tmp_path / "runtime")
+    original_validate = generator_module.validate_puzzle
+    attempts = 0
+
+    def reject_first_candidate(database_path: Path, manifest: PuzzleManifest):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise PuzzleValidationError("synthetic rejection")
+        return original_validate(database_path, manifest)
+
+    monkeypatch.setattr(generator_module, "validate_puzzle", reject_first_candidate)
+
+    manifest, _ = build_puzzle(0, runtime_paths, max_attempts=2)
+
+    assert attempts == 2
+    assert manifest.game_id == 0
+    assert GameRepository(runtime_paths).active_game_id() == 0
+
+
+def test_failed_artifact_install_does_not_activate_partial_game(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    runtime_paths = RuntimePaths.from_root(tmp_path / "runtime")
+    build_puzzle(0, runtime_paths, seed="active-zero")
+    original_replace = Path.replace
+
+    def fail_validation_install(source: Path, target: Path) -> Path:
+        if target == runtime_paths.validation_report(1):
+            raise PermissionError("synthetic activation failure")
+        return original_replace(source, target)
+
+    monkeypatch.setattr(Path, "replace", fail_validation_install)
+
+    with pytest.raises(PermissionError, match="activation failure"):
+        build_puzzle(1, runtime_paths, seed="failed-one")
+
+    assert GameRepository(runtime_paths).active_game_id() == 0
+    assert not runtime_paths.puzzle_database(1).exists()
+    assert not runtime_paths.game_manifest(1).exists()
+    assert not runtime_paths.validation_report(1).exists()
 
 
 def test_stage_2_instructions_are_not_stored_in_gameplay_database(

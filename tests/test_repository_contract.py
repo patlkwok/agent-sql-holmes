@@ -24,3 +24,8 @@ def test_runtime_directories_use_the_separate_runtime_tree() -> None:
 
     assert settings.runtime_root.resolve() == expected_runtime_root
     assert expected_runtime_root != Path(expected_runtime_root.anchor)
+
+
+def test_project_root_is_the_checkout_even_when_package_is_installed() -> None:
+    assert (PROJECT_ROOT / "pyproject.toml").is_file()
+    assert (PROJECT_ROOT / "src" / "agent_sql_holmes").is_dir()

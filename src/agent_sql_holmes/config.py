@@ -5,7 +5,23 @@ from pathlib import Path
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
+
+def _discover_project_root() -> Path:
+    """Find the source checkout without assuming the package is imported from it."""
+    working_directory = Path.cwd().resolve()
+    for candidate in (working_directory, *working_directory.parents):
+        if (candidate / "pyproject.toml").is_file() and (
+            candidate / "src" / "agent_sql_holmes"
+        ).is_dir():
+            return candidate
+
+    source_candidate = Path(__file__).resolve().parents[2]
+    if (source_candidate / "pyproject.toml").is_file():
+        return source_candidate
+    return working_directory
+
+
+PROJECT_ROOT = _discover_project_root()
 
 
 class Settings(BaseSettings):
@@ -28,6 +44,20 @@ class Settings(BaseSettings):
         validation_alias="OPENROUTER_API_KEY",
         repr=False,
     )
+    allowed_openrouter_models: str | None = Field(
+        default=None,
+        validation_alias="ASH_ALLOWED_OPENROUTER_MODELS",
+    )
+
+    @property
+    def allowed_openrouter_model_ids(self) -> frozenset[str]:
+        if not self.allowed_openrouter_models:
+            return frozenset()
+        return frozenset(
+            model_id.strip()
+            for model_id in self.allowed_openrouter_models.split(",")
+            if model_id.strip()
+        )
 
 
 settings = Settings()

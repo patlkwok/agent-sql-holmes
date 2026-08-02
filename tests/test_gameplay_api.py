@@ -6,8 +6,9 @@ from typing import Any
 
 from fastapi.testclient import TestClient
 
+from agent_sql_holmes.config import settings
 from agent_sql_holmes.game_repository import GameRepository
-from agent_sql_holmes.main import app
+from agent_sql_holmes.main import _model_is_eligible, app
 from agent_sql_holmes.openrouter import OpenRouterModel
 from agent_sql_holmes.puzzles.generator import build_puzzle
 from agent_sql_holmes.runs import RunService
@@ -208,6 +209,15 @@ def test_agent_model_is_selected_per_run_and_rechecked_for_tool_support(
     assert selected.json()["model_id"] == "example/tool"
     assert rejected.status_code == 422
     assert "supports tools" in rejected.json()["detail"]
+
+
+def test_optional_model_allowlist_restricts_other_tool_models(monkeypatch: Any) -> None:
+    allowed = OpenRouterModel("example/allowed", "Allowed", None, None, None, True)
+    blocked = OpenRouterModel("example/blocked", "Blocked", None, None, None, True)
+    monkeypatch.setattr(settings, "allowed_openrouter_models", "example/allowed")
+
+    assert _model_is_eligible(allowed) is True
+    assert _model_is_eligible(blocked) is False
 
 
 def test_reshuffle_can_start_an_unranked_semantic_playthrough(

@@ -5,6 +5,8 @@ from typing import Any
 
 import httpx2
 
+from agent_sql_holmes.protocol import MODEL_PARAMETERS
+
 OPENROUTER_MODELS_URL = "https://openrouter.ai/api/v1/models"
 OPENROUTER_CHAT_URL = "https://openrouter.ai/api/v1/chat/completions"
 
@@ -171,10 +173,7 @@ async def send_openrouter_chat(
                 "model": model,
                 "messages": messages,
                 "tools": tools,
-                "tool_choice": "auto",
-                "parallel_tool_calls": False,
-                "temperature": 0,
-                "max_tokens": 2_048,
+                **MODEL_PARAMETERS,
             },
         )
         response.raise_for_status()

@@ -118,7 +118,9 @@ It:
 
 - resolves the key from `OPENROUTER_API_KEY` or the Git-ignored backend secret
   store populated by the local Settings page;
-- uses a curated allowlist of models compatible with the action protocol;
+- exposes only models currently reported as tool-capable by OpenRouter;
+- optionally restricts that compatibility set with the operator-owned
+  `ASH_ALLOWED_OPENROUTER_MODELS` allowlist;
 - applies fixed benchmark parameters;
 - enforces per-run request, token, timeout, and cost limits;
 - records provider-reported usage, latency, finish reason, and cost;
@@ -131,11 +133,11 @@ The Settings API accepts a write-only key submission over loopback but never ret
 the stored key. The key must not appear in browser assets, browser storage, API
 responses, model messages, event traces, or committed files.
 
-The backend exposes a sanitized OpenRouter model list for human selectors. It calls
-only the fixed OpenRouter Models endpoint, returns no credential or authorization
-metadata, and marks models compatible with the structured-action requirements. A
-saved default is a convenience preference; the exact model is revalidated and
-recorded when a run starts.
+The backend exposes a sanitized, compatibility-filtered OpenRouter model list for
+human selectors. It calls only the fixed OpenRouter Models endpoint and returns no
+credential or authorization metadata. The exact per-run model is revalidated and
+recorded when a run starts; the Settings default applies only to optional puzzle
+semantic checks.
 
 ## 8. Spectator UI contract
 

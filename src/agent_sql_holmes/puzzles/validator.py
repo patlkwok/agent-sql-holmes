@@ -30,6 +30,8 @@ class ValidationReport:
     stage_2_clue_counts: dict[str, int]
     stage_1_without_clue_counts: dict[str, int]
     stage_2_without_clue_counts: dict[str, int]
+    stage_1_prefix_counts: dict[str, int]
+    stage_2_prefix_counts: dict[str, int]
     report_id: int
     witness_ids: tuple[int, int]
     plan_fingerprint: str
@@ -540,11 +542,15 @@ def _validate_stage_candidates(
     dict[str, int],
     dict[str, int],
     dict[str, int],
+    dict[str, int],
+    dict[str, int],
 ]:
-    stage_1_ids = frozenset(
+    stage_1_order = tuple(
         clue.clue_id for clue in manifest.plan.stage_1_clues if clue.source == "interview"
     )
-    stage_2_ids = frozenset(clue.clue_id for clue in manifest.plan.stage_2_clues)
+    stage_2_order = tuple(clue.clue_id for clue in manifest.plan.stage_2_clues)
+    stage_1_ids = frozenset(stage_1_order)
+    stage_2_ids = frozenset(stage_2_order)
 
     stage_1_counts = {
         clue_id: len(_stage_1_candidates(connection, manifest.plan, frozenset({clue_id})))
@@ -579,6 +585,31 @@ def _validate_stage_candidates(
     if any(count <= 1 for count in stage_2_without.values()):
         raise PuzzleValidationError("Every Stage 2 clue must contribute to uniqueness")
 
+    stage_1_prefixes = {
+        "+".join(stage_1_order[:index]): len(
+            _stage_1_candidates(
+                connection,
+                manifest.plan,
+                frozenset(stage_1_order[:index]),
+            )
+        )
+        for index in range(1, len(stage_1_order) + 1)
+    }
+    stage_2_prefixes = {
+        "+".join(stage_2_order[:index]): len(
+            _stage_2_candidates(
+                connection,
+                manifest.plan,
+                frozenset(stage_2_order[:index]),
+            )
+        )
+        for index in range(1, len(stage_2_order) + 1)
+    }
+    if any(count <= 1 for count in tuple(stage_1_prefixes.values())[:-1]):
+        raise PuzzleValidationError("A Stage 1 clue prefix resolves the answer too early")
+    if any(count <= 1 for count in tuple(stage_2_prefixes.values())[:-1]):
+        raise PuzzleValidationError("A Stage 2 clue prefix resolves the answer too early")
+
     if stage_1_full[0] != manifest.stage_1_answer:
         raise PuzzleValidationError("Stage 1 generator answer disagrees with independent solver")
     if stage_2_full[0] != manifest.stage_2_answer:
@@ -591,6 +622,8 @@ def _validate_stage_candidates(
         stage_2_counts,
         stage_1_without,
         stage_2_without,
+        stage_1_prefixes,
+        stage_2_prefixes,
     )
 
 
@@ -765,6 +798,8 @@ def validate_puzzle(
             stage_2_counts,
             stage_1_without,
             stage_2_without,
+            stage_1_prefixes,
+            stage_2_prefixes,
         ) = _validate_stage_candidates(connection, manifest)
         _validate_stage_2_interview(
             connection,
@@ -792,6 +827,8 @@ def validate_puzzle(
         stage_2_clue_counts=stage_2_counts,
         stage_1_without_clue_counts=stage_1_without,
         stage_2_without_clue_counts=stage_2_without,
+        stage_1_prefix_counts=stage_1_prefixes,
+        stage_2_prefix_counts=stage_2_prefixes,
         report_id=report_id,
         witness_ids=witness_ids,
         plan_fingerprint=manifest.plan.fingerprint,

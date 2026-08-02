@@ -5,7 +5,9 @@ import json
 from pathlib import Path
 from typing import Any
 
-from agent_sql_holmes.agent_runner import run_reference_agent
+import pytest
+
+from agent_sql_holmes.agent_runner import run_reference_agent, validate_action_arguments
 from agent_sql_holmes.game_repository import GameRepository
 from agent_sql_holmes.local_settings import LocalSettingsStore
 from agent_sql_holmes.openrouter import (
@@ -114,3 +116,23 @@ def test_reference_agent_uses_shared_stage_gated_actions(
         event["type"] == "agent_status" and "reasoning" in json.dumps(event).lower()
         for event in snapshot["events"]
     )
+
+
+@pytest.mark.parametrize(
+    ("name", "arguments"),
+    (
+        ("query_sql", '{"sql":"SELECT 1","url":"https://example.com"}'),
+        ("submit_stage_1", '{"person_id":true}'),
+        ("inspect_schema", '{"unexpected":1}'),
+        ("unknown_action", "{}"),
+    ),
+)
+def test_agent_action_arguments_are_strictly_validated(name: str, arguments: str) -> None:
+    with pytest.raises(ValueError):
+        validate_action_arguments(name, arguments)
+
+
+def test_valid_agent_action_arguments_are_normalized() -> None:
+    assert validate_action_arguments("query_sql", '{"sql":"SELECT 1"}') == {
+        "sql": "SELECT 1"
+    }

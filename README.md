@@ -73,8 +73,9 @@ agent-sql-holmes
 
 Open `http://127.0.0.1:8000`. The one local process serves both the browser UI and
 API and binds to loopback by default. Runtime puzzles, history, and settings are
-created beneath the Git-ignored `runtime/` directory. Stop the application with
-`Ctrl+C`.
+created beneath the Git-ignored `runtime/` directory in the source checkout. The
+launcher discovers that checkout from the current directory, so run it from the
+repository root or one of its subdirectories. Stop the application with `Ctrl+C`.
 
 An OpenRouter key is needed only for Watch an Agent Play and optional semantic
 checks. Human play, reshuffling, history, and deterministic puzzle validation work
@@ -150,6 +151,10 @@ The OpenRouter key can be entered on the local Settings page or provided through
 `OPENROUTER_API_KEY` in `.env`. The Settings page stores its write-only copy under
 `runtime/state/`; the backend never returns it to the browser. Never commit `.env`
 or anything under `runtime/`.
+
+By default, the model selectors show every currently available tool-capable model
+returned by OpenRouter. Set `ASH_ALLOWED_OPENROUTER_MODELS` to a comma-separated
+list of exact model IDs when a release or experiment needs a narrower allowlist.
 
 ## License
 

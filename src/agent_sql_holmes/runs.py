@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import threading
 import time
@@ -13,7 +14,21 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any, Literal
 
-from agent_sql_holmes.game_repository import GameRepository
+from agent_sql_holmes import __version__
+from agent_sql_holmes.game_repository import GameRepository, GameRepositoryError
+from agent_sql_holmes.protocol import (
+    ACTION_SCHEMA_VERSION,
+    AGENT_WALL_CLOCK_SECONDS,
+    BENCHMARK_PROTOCOL_VERSION,
+    HUMAN_WALL_CLOCK_SECONDS,
+    MAX_COMPLETION_TOKENS,
+    MAX_COST_USD,
+    MAX_MODEL_REQUESTS,
+    MAX_PROMPT_TOKENS,
+    MAX_TOTAL_TOKENS,
+    MODEL_PARAMETERS,
+    REFERENCE_AGENT_PROTOCOL_VERSION,
+)
 from agent_sql_holmes.puzzles.schema import GAMEPLAY_TABLES
 from agent_sql_holmes.query_service import (
     QueryError,
@@ -107,7 +122,22 @@ class RunService:
                     cached_tokens INTEGER NOT NULL DEFAULT 0,
                     total_tokens INTEGER NOT NULL DEFAULT 0,
                     cost_usd TEXT NOT NULL DEFAULT '0',
-                    termination_reason TEXT
+                    termination_reason TEXT,
+                    database_checksum TEXT NOT NULL DEFAULT '',
+                    benchmark_version TEXT NOT NULL DEFAULT '',
+                    benchmark_protocol_version TEXT NOT NULL DEFAULT '',
+                    schema_version TEXT NOT NULL DEFAULT '',
+                    family_id TEXT NOT NULL DEFAULT '',
+                    family_version TEXT NOT NULL DEFAULT '',
+                    renderer_version TEXT NOT NULL DEFAULT '',
+                    difficulty_profile TEXT NOT NULL DEFAULT '',
+                    plan_fingerprint TEXT NOT NULL DEFAULT '',
+                    reference_agent_version TEXT,
+                    action_schema_version TEXT,
+                    model_parameters_json TEXT NOT NULL DEFAULT '{}',
+                    limits_json TEXT NOT NULL DEFAULT '{}',
+                    source_revision TEXT,
+                    sql_execution_ms REAL NOT NULL DEFAULT 0
                 );
 
                 CREATE TABLE IF NOT EXISTS run_events (
@@ -135,6 +165,29 @@ class RunService:
                 connection.execute(
                     "ALTER TABLE runs ADD COLUMN rank_eligible INTEGER NOT NULL DEFAULT 1"
                 )
+            migrations = {
+                "database_checksum": "TEXT NOT NULL DEFAULT ''",
+                "benchmark_version": "TEXT NOT NULL DEFAULT ''",
+                "benchmark_protocol_version": "TEXT NOT NULL DEFAULT ''",
+                "schema_version": "TEXT NOT NULL DEFAULT ''",
+                "family_id": "TEXT NOT NULL DEFAULT ''",
+                "family_version": "TEXT NOT NULL DEFAULT ''",
+                "renderer_version": "TEXT NOT NULL DEFAULT ''",
+                "difficulty_profile": "TEXT NOT NULL DEFAULT ''",
+                "plan_fingerprint": "TEXT NOT NULL DEFAULT ''",
+                "reference_agent_version": "TEXT",
+                "action_schema_version": "TEXT",
+                "model_parameters_json": "TEXT NOT NULL DEFAULT '{}'",
+                "limits_json": "TEXT NOT NULL DEFAULT '{}'",
+                "source_revision": "TEXT",
+                "sql_execution_ms": "REAL NOT NULL DEFAULT 0",
+            }
+            columns = {
+                str(row["name"]) for row in connection.execute("PRAGMA table_info(runs)").fetchall()
+            }
+            for column, definition in migrations.items():
+                if column not in columns:
+                    connection.execute(f"ALTER TABLE runs ADD COLUMN {column} {definition}")
             active_rows = connection.execute(
                 "SELECT run_id FROM runs WHERE status = 'active'"
             ).fetchall()
@@ -198,6 +251,28 @@ class RunService:
             raise RunNotFoundError("Run was not found")
         return row
 
+    def _limits(self, participant_type: ParticipantType) -> dict[str, int | str]:
+        limits: dict[str, int | str] = {
+            "answer_attempts_per_stage": self.MAX_ANSWER_ATTEMPTS_PER_STAGE,
+            "sql_calls": self.MAX_SQL_CALLS,
+            "wall_clock_seconds": (
+                HUMAN_WALL_CLOCK_SECONDS
+                if participant_type == "human"
+                else AGENT_WALL_CLOCK_SECONDS
+            ),
+        }
+        if participant_type == "agent":
+            limits.update(
+                {
+                    "model_requests": MAX_MODEL_REQUESTS,
+                    "prompt_tokens": MAX_PROMPT_TOKENS,
+                    "completion_tokens": MAX_COMPLETION_TOKENS,
+                    "total_tokens": MAX_TOTAL_TOKENS,
+                    "cost_usd": str(MAX_COST_USD),
+                }
+            )
+        return limits
+
     def create_run(
         self,
         participant_type: ParticipantType,
@@ -212,6 +287,7 @@ class RunService:
         if participant_type == "agent" and not model_id:
             raise ValueError("Agent runs require an exact model ID")
         manifest = self._games.active_manifest()
+        limits = self._limits(participant_type)
         run_id = uuid.uuid4().hex
         now_unix = time.time()
         with self._lock, self._connection() as connection:
@@ -220,20 +296,54 @@ class RunService:
                 INSERT INTO runs (
                     run_id, game_id, participant_type, display_name, model_id,
                     status, current_stage, started_at, started_unix,
-                    run_purpose, rank_eligible
-                ) VALUES (?, ?, ?, ?, ?, 'active', 1, ?, ?, ?, ?)
+                    run_purpose, rank_eligible, database_checksum,
+                    benchmark_version, benchmark_protocol_version, schema_version,
+                    family_id, family_version, renderer_version, difficulty_profile,
+                    plan_fingerprint, reference_agent_version, action_schema_version,
+                    model_parameters_json, limits_json, source_revision
+                ) VALUES (
+                    :run_id, :game_id, :participant_type, :display_name, :model_id,
+                    'active', 1, :started_at, :started_unix, :run_purpose,
+                    :rank_eligible, :database_checksum, :benchmark_version,
+                    :benchmark_protocol_version, :schema_version, :family_id,
+                    :family_version, :renderer_version, :difficulty_profile,
+                    :plan_fingerprint, :reference_agent_version, :action_schema_version,
+                    :model_parameters_json, :limits_json, :source_revision
+                )
                 """,
-                (
-                    run_id,
-                    manifest.game_id,
-                    participant_type,
-                    normalized_name,
-                    model_id,
-                    _utc_now(),
-                    now_unix,
-                    purpose,
-                    int(purpose == "benchmark"),
-                ),
+                {
+                    "run_id": run_id,
+                    "game_id": manifest.game_id,
+                    "participant_type": participant_type,
+                    "display_name": normalized_name,
+                    "model_id": model_id,
+                    "started_at": _utc_now(),
+                    "started_unix": now_unix,
+                    "run_purpose": purpose,
+                    "rank_eligible": int(purpose == "benchmark"),
+                    "database_checksum": manifest.database_checksum,
+                    "benchmark_version": __version__,
+                    "benchmark_protocol_version": BENCHMARK_PROTOCOL_VERSION,
+                    "schema_version": manifest.schema_version,
+                    "family_id": manifest.plan.family,
+                    "family_version": manifest.plan.family_version,
+                    "renderer_version": manifest.plan.renderer_version,
+                    "difficulty_profile": manifest.plan.difficulty_profile,
+                    "plan_fingerprint": manifest.plan.fingerprint,
+                    "reference_agent_version": (
+                        REFERENCE_AGENT_PROTOCOL_VERSION
+                        if participant_type == "agent"
+                        else None
+                    ),
+                    "action_schema_version": (
+                        ACTION_SCHEMA_VERSION if participant_type == "agent" else None
+                    ),
+                    "model_parameters_json": json.dumps(MODEL_PARAMETERS, sort_keys=True)
+                    if participant_type == "agent"
+                    else "{}",
+                    "limits_json": json.dumps(limits, sort_keys=True),
+                    "source_revision": os.environ.get("ASH_SOURCE_REVISION") or None,
+                },
             )
             self._append_event(
                 connection,
@@ -244,6 +354,12 @@ class RunService:
                     "display_name": normalized_name,
                     "model_id": model_id,
                     "run_purpose": purpose,
+                    "benchmark_protocol_version": BENCHMARK_PROTOCOL_VERSION,
+                    "reference_agent_version": (
+                        REFERENCE_AGENT_PROTOCOL_VERSION
+                        if participant_type == "agent"
+                        else None
+                    ),
                 },
             )
             self._append_event(
@@ -255,7 +371,15 @@ class RunService:
         return self.snapshot(run_id)
 
     def active_count(self) -> int:
-        with self._connection() as connection:
+        with self._lock, self._connection() as connection:
+            active_rows = connection.execute(
+                "SELECT * FROM runs WHERE status = 'active'"
+            ).fetchall()
+            for row in active_rows:
+                try:
+                    self._require_active(connection, row)
+                except RunConflictError:
+                    pass
             return int(
                 connection.execute("SELECT COUNT(*) FROM runs WHERE status = 'active'").fetchone()[
                     0
@@ -265,9 +389,23 @@ class RunService:
     @staticmethod
     def _summary(row: sqlite3.Row) -> dict[str, Any]:
         completed_unix = row["completed_unix"]
+        stage_1_completed_unix = row["stage_1_completed_unix"]
         duration_ms = (
             max(0, int((float(completed_unix) - float(row["started_unix"])) * 1_000))
             if completed_unix is not None
+            else None
+        )
+        stage_1_duration_ms = (
+            max(
+                0,
+                int((float(stage_1_completed_unix) - float(row["started_unix"])) * 1_000),
+            )
+            if stage_1_completed_unix is not None
+            else None
+        )
+        stage_2_duration_ms = (
+            max(0, int((float(completed_unix) - float(stage_1_completed_unix)) * 1_000))
+            if completed_unix is not None and stage_1_completed_unix is not None
             else None
         )
         return {
@@ -283,8 +421,11 @@ class RunService:
             "started_at": str(row["started_at"]),
             "completed_at": row["completed_at"],
             "duration_ms": duration_ms,
+            "stage_1_duration_ms": stage_1_duration_ms,
+            "stage_2_duration_ms": stage_2_duration_ms,
             "sql_calls": int(row["sql_calls"]),
             "invalid_sql_calls": int(row["invalid_sql_calls"]),
+            "sql_execution_ms": float(row["sql_execution_ms"]),
             "incorrect_attempts": int(row["incorrect_stage_1"]) + int(row["incorrect_stage_2"]),
             "model_requests": int(row["model_requests"]),
             "total_tokens": int(row["total_tokens"]),
@@ -354,18 +495,31 @@ class RunService:
         grouped: dict[str, list[dict[str, Any]]] = {}
         for row in rows:
             summary = self._summary(row)
-            identity = (
+            identity_key = (
                 str(summary["display_name"])
                 if participant_type == "human"
-                else str(summary["model_id"] or summary["display_name"])
+                else json.dumps(
+                    {
+                        "model_id": row["model_id"],
+                        "reference_agent_version": row["reference_agent_version"],
+                        "model_parameters": json.loads(str(row["model_parameters_json"])),
+                    },
+                    sort_keys=True,
+                    separators=(",", ":"),
+                )
             )
-            grouped.setdefault(identity, []).append(summary)
+            grouped.setdefault(identity_key, []).append(summary)
 
         result_rows: list[dict[str, Any]] = []
-        for identity, attempts in grouped.items():
+        for identity_key, attempts in grouped.items():
             successful = [run for run in attempts if run["status"] == "completed"]
             if not successful:
                 continue
+            identity = (
+                str(attempts[0]["display_name"])
+                if participant_type == "human"
+                else str(attempts[0]["model_id"] or attempts[0]["display_name"])
+            )
 
             def key(run: dict[str, Any]) -> tuple[int, int, int]:
                 duration = int(run["duration_ms"])
@@ -408,6 +562,7 @@ class RunService:
                     "identity": identity,
                     "display_name": identity,
                     "model_id": identity if participant_type == "agent" else None,
+                    "configuration_id": identity_key,
                     "successful_runs": len(successful),
                     "total_runs": len(attempts),
                     "representative_run_id": representative_run_id,
@@ -436,9 +591,17 @@ class RunService:
     def initialize_empty_history(self) -> None:
         self._initialize()
 
-    def _require_active(self, row: sqlite3.Row) -> None:
+    def _require_active(self, connection: sqlite3.Connection, row: sqlite3.Row) -> None:
         if row["status"] != "active":
             raise RunConflictError("This run is no longer active")
+        wall_limit = (
+            HUMAN_WALL_CLOCK_SECONDS
+            if row["participant_type"] == "human"
+            else AGENT_WALL_CLOCK_SECONDS
+        )
+        if time.time() - float(row["started_unix"]) > wall_limit:
+            self._terminate_locked(connection, row, "wall_clock_timeout")
+            raise RunConflictError("The run's wall-clock limit has been reached")
 
     def _require_human_api(self, row: sqlite3.Row) -> None:
         if row["participant_type"] != "human":
@@ -453,16 +616,22 @@ class RunService:
     ) -> dict[str, Any]:
         with self._lock, self._connection() as connection:
             row = self._run(connection, run_id)
-            self._require_active(row)
+            self._require_active(connection, row)
             if not internal_agent:
                 self._require_human_api(row)
             if int(row["sql_calls"]) >= self.MAX_SQL_CALLS:
                 self._terminate_locked(connection, row, "sql_call_limit")
                 raise RunConflictError("The SQL-call limit has been reached")
             game_id = int(row["game_id"])
+            connection.execute(
+                "UPDATE runs SET sql_calls = sql_calls + 1 WHERE run_id = ?",
+                (run_id,),
+            )
+            self._append_event(connection, run_id, "sql_submitted", {"sql": sql})
 
         result_payload: dict[str, Any]
         invalid = False
+        query_started = time.perf_counter()
         try:
             result = execute_readonly_sql(
                 self._games.paths.puzzle_database(game_id),
@@ -475,6 +644,7 @@ class RunService:
                 "ok": True,
                 "columns": list(result.columns),
                 "rows": [list(result_row) for result_row in result.rows],
+                "row_count": len(result.rows),
                 "truncated": result.truncated,
                 "returned_bytes": result.returned_bytes,
                 "execution_ms": result.execution_ms,
@@ -492,19 +662,19 @@ class RunService:
                 "ok": False,
                 "error": str(exc),
                 "error_category": category,
+                "execution_ms": (time.perf_counter() - query_started) * 1_000,
             }
 
         with self._lock, self._connection() as connection:
-            row = self._run(connection, run_id)
-            self._require_active(row)
+            self._run(connection, run_id)
             connection.execute(
                 """
                 UPDATE runs
-                SET sql_calls = sql_calls + 1,
-                    invalid_sql_calls = invalid_sql_calls + ?
+                SET invalid_sql_calls = invalid_sql_calls + ?,
+                    sql_execution_ms = sql_execution_ms + ?
                 WHERE run_id = ?
                 """,
-                (int(invalid), run_id),
+                (int(invalid), float(result_payload["execution_ms"]), run_id),
             )
             self._append_event(
                 connection,
@@ -523,7 +693,7 @@ class RunService:
     ) -> AnswerResult:
         with self._lock, self._connection() as connection:
             row = self._run(connection, run_id)
-            self._require_active(row)
+            self._require_active(connection, row)
             if not internal_agent:
                 self._require_human_api(row)
             stage = int(row["current_stage"])
@@ -561,17 +731,32 @@ class RunService:
                 )
             elif correct:
                 now = time.time()
-                connection.execute(
-                    """
-                    UPDATE runs
-                    SET status = 'completed',
-                        completed_at = ?,
-                        completed_unix = ?
-                    WHERE run_id = ?
-                    """,
-                    (_utc_now(), now, run_id),
-                )
-                self._append_event(connection, run_id, "run_completed", {})
+                try:
+                    checksum_valid = self._games.verify_database(
+                        int(row["game_id"]),
+                        str(row["database_checksum"]),
+                    )
+                except GameRepositoryError:
+                    checksum_valid = False
+                if not checksum_valid:
+                    self._terminate_locked(connection, row, "puzzle_integrity_error")
+                else:
+                    connection.execute(
+                        """
+                        UPDATE runs
+                        SET status = 'completed',
+                            completed_at = ?,
+                            completed_unix = ?
+                        WHERE run_id = ?
+                        """,
+                        (_utc_now(), now, run_id),
+                    )
+                    self._append_event(
+                        connection,
+                        run_id,
+                        "run_completed",
+                        {"database_checksum_verified": True},
+                    )
             else:
                 column = "incorrect_stage_1" if stage == 1 else "incorrect_stage_2"
                 connection.execute(
@@ -596,7 +781,7 @@ class RunService:
             return
         with self._lock, self._connection() as connection:
             row = self._run(connection, run_id)
-            self._require_active(row)
+            self._require_active(connection, row)
             self._append_event(
                 connection,
                 run_id,
@@ -663,6 +848,15 @@ class RunService:
     ) -> None:
         if row["status"] != "active":
             return
+        try:
+            checksum_valid = self._games.verify_database(
+                int(row["game_id"]),
+                str(row["database_checksum"]),
+            )
+        except GameRepositoryError:
+            checksum_valid = False
+        if not checksum_valid:
+            reason = "puzzle_integrity_error"
         connection.execute(
             """
             UPDATE runs
@@ -694,8 +888,13 @@ class RunService:
             self._terminate_locked(connection, row, reason[:80])
 
     def snapshot(self, run_id: str) -> dict[str, Any]:
-        with self._connection() as connection:
+        with self._lock, self._connection() as connection:
             row = self._run(connection, run_id)
+            if row["status"] == "active":
+                try:
+                    self._require_active(connection, row)
+                except RunConflictError:
+                    row = self._run(connection, run_id)
             event_rows = connection.execute(
                 """
                 SELECT sequence, event_type, payload_json, created_at
@@ -711,6 +910,7 @@ class RunService:
         now = time.time()
         end = float(row["completed_unix"]) if row["completed_unix"] else now
         duration_ms = max(0, int((end - float(row["started_unix"])) * 1_000))
+        summary = self._summary(row)
         events = [
             {
                 "sequence": int(event["sequence"]),
@@ -743,14 +943,14 @@ class RunService:
                 else manifest.plan.stage_2_instructions
             ),
             "schema": {table: list(columns) for table, columns in sorted(GAMEPLAY_TABLES.items())},
-            "limits": {
-                "answer_attempts_per_stage": self.MAX_ANSWER_ATTEMPTS_PER_STAGE,
-                "sql_calls": self.MAX_SQL_CALLS,
-            },
+            "limits": json.loads(str(row["limits_json"])),
             "metrics": {
                 "duration_ms": duration_ms,
+                "stage_1_duration_ms": summary["stage_1_duration_ms"],
+                "stage_2_duration_ms": summary["stage_2_duration_ms"],
                 "sql_calls": int(row["sql_calls"]),
                 "invalid_sql_calls": int(row["invalid_sql_calls"]),
+                "sql_execution_ms": float(row["sql_execution_ms"]),
                 "incorrect_attempts": int(row["incorrect_stage_1"]) + int(row["incorrect_stage_2"]),
                 "model_requests": int(row["model_requests"]),
                 "model_latency_ms": model_latency_ms,

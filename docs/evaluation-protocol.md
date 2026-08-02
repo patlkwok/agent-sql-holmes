@@ -24,8 +24,10 @@ On first launch, if no valid active game exists:
 7. mark game 0 active.
 
 The Reshuffle Game operation follows the same process with a new seed and the next
-monotonic game ID. Activation is atomic. A failed generation leaves the previous
-game active. Reshuffling is unavailable during an active run.
+monotonic game ID. Random candidates rejected by mandatory validation are retried up
+to the versioned attempt limit. Activation atomically replaces a private active-game
+pointer only after all immutable artifacts are installed. A failed generation leaves
+the previous game active. Reshuffling is unavailable during an active run.
 
 The seed, expected answers, hidden Stage 2 instructions, generator labels, and
 validation output are never included in agent-visible or human gameplay packages.
