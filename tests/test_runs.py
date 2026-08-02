@@ -1,0 +1,226 @@
+from __future__ import annotations
+
+import json
+import sqlite3
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+import agent_sql_holmes.runs as runs_module
+from agent_sql_holmes.game_repository import GameRepository
+from agent_sql_holmes.puzzles.generator import build_puzzle
+from agent_sql_holmes.runs import RunConflictError, RunService
+from agent_sql_holmes.storage import RuntimePaths
+
+
+@pytest.fixture
+def run_environment(tmp_path: Path) -> tuple[RunService, GameRepository]:
+    paths = RuntimePaths.from_root(tmp_path / "runtime")
+    build_puzzle(0, paths, seed="run-service-seed")
+    games = GameRepository(paths)
+    return RunService(paths.results_database, games), games
+
+
+def test_human_run_hides_stage_2_until_correct_stage_1(
+    run_environment: tuple[RunService, GameRepository],
+) -> None:
+    runs, games = run_environment
+    manifest = games.active_manifest()
+    run = runs.create_run("human", display_name="Detective")
+
+    assert run["current_stage"] == 1
+    assert run["instructions"] == manifest.plan.stage_1_instructions
+    assert manifest.plan.stage_2_instructions not in json.dumps(run)
+
+    wrong = runs.submit_answer(run["run_id"], -1)
+    assert wrong.correct is False
+    assert wrong.snapshot["current_stage"] == 1
+    assert manifest.plan.stage_2_instructions not in json.dumps(wrong.snapshot)
+
+    stage_1 = runs.submit_answer(run["run_id"], manifest.stage_1_answer)
+    assert stage_1.correct is True
+    assert stage_1.snapshot["current_stage"] == 2
+    assert stage_1.snapshot["instructions"] == manifest.plan.stage_2_instructions
+
+    stage_2 = runs.submit_answer(run["run_id"], manifest.stage_2_answer)
+    assert stage_2.correct is True
+    assert stage_2.completed is True
+    assert stage_2.snapshot["status"] == "completed"
+    assert runs.active_count() == 0
+
+
+def test_semantic_validation_run_is_persisted_but_not_ranked(
+    run_environment: tuple[RunService, GameRepository],
+) -> None:
+    runs, games = run_environment
+    manifest = games.active_manifest()
+    validation_run = runs.create_run(
+        "agent",
+        display_name="example/validator",
+        model_id="example/validator",
+        purpose="semantic_validation",
+    )
+
+    runs.submit_answer(
+        validation_run["run_id"],
+        manifest.stage_1_answer,
+        internal_agent=True,
+    )
+    completed = runs.submit_answer(
+        validation_run["run_id"],
+        manifest.stage_2_answer,
+        internal_agent=True,
+    )
+
+    assert completed.completed is True
+    assert completed.snapshot["run_purpose"] == "semantic_validation"
+    assert completed.snapshot["rank_eligible"] is False
+    assert runs.list_history()["total"] == 1
+    assert (
+        runs.leaderboard(
+            manifest.game_id,
+            "agent",
+            aggregation="best",
+            ranking="time",
+        )["rows"]
+        == []
+    )
+
+
+def test_queries_and_failures_are_counted_without_modifying_puzzle(
+    run_environment: tuple[RunService, GameRepository],
+) -> None:
+    runs, games = run_environment
+    run = runs.create_run("human", display_name="Detective")
+    database_path = games.paths.puzzle_database(0)
+    checksum_before = database_path.read_bytes()
+
+    successful = runs.execute_sql(run["run_id"], "SELECT id, name FROM person LIMIT 2")
+    rejected = runs.execute_sql(run["run_id"], "DELETE FROM person")
+
+    assert successful["metrics"]["sql_calls"] == 1
+    assert rejected["metrics"]["sql_calls"] == 2
+    assert rejected["metrics"]["invalid_sql_calls"] == 1
+    assert rejected["events"][-1]["payload"]["ok"] is False
+    assert database_path.read_bytes() == checksum_before
+
+
+def test_agent_run_is_read_only_to_external_gameplay_actions(
+    run_environment: tuple[RunService, GameRepository],
+) -> None:
+    runs, _ = run_environment
+    run = runs.create_run(
+        "agent",
+        display_name="example/model",
+        model_id="example/model",
+    )
+
+    with pytest.raises(RunConflictError, match="read-only"):
+        runs.execute_sql(run["run_id"], "SELECT 1")
+    with pytest.raises(RunConflictError, match="read-only"):
+        runs.submit_answer(run["run_id"], 1)
+
+
+def test_three_wrong_answers_end_run_without_stage_2_leakage(
+    run_environment: tuple[RunService, GameRepository],
+) -> None:
+    runs, games = run_environment
+    manifest = games.active_manifest()
+    run = runs.create_run("human", display_name="Detective")
+
+    for _ in range(3):
+        result = runs.submit_answer(run["run_id"], -1)
+
+    assert result.snapshot["status"] == "failed"
+    assert result.snapshot["termination_reason"] == "answer_attempt_limit"
+    assert manifest.plan.stage_2_instructions not in json.dumps(result.snapshot)
+
+
+def test_history_and_separate_leaderboards_include_saved_metrics(
+    run_environment: tuple[RunService, GameRepository],
+) -> None:
+    runs, games = run_environment
+    manifest = games.active_manifest()
+
+    human = runs.create_run("human", display_name="Detective")
+    runs.execute_sql(human["run_id"], "SELECT id FROM person LIMIT 1")
+    runs.submit_answer(human["run_id"], manifest.stage_1_answer)
+    runs.submit_answer(human["run_id"], manifest.stage_2_answer)
+
+    agent = runs.create_run(
+        "agent",
+        display_name="example/model",
+        model_id="example/model",
+    )
+    runs.execute_sql(agent["run_id"], "SELECT id FROM person LIMIT 1", internal_agent=True)
+    runs.add_model_usage(agent["run_id"], {"total_tokens": 123, "cost_usd": "0.0042"})
+    runs.submit_answer(
+        agent["run_id"],
+        manifest.stage_1_answer,
+        internal_agent=True,
+    )
+    runs.submit_answer(
+        agent["run_id"],
+        manifest.stage_2_answer,
+        internal_agent=True,
+    )
+
+    history = runs.list_history()
+    human_board = runs.leaderboard(
+        0,
+        "human",
+        aggregation="best",
+        ranking="time",
+    )
+    agent_board = runs.leaderboard(
+        0,
+        "agent",
+        aggregation="average",
+        ranking="sql_calls",
+    )
+
+    assert history["total"] == 2
+    assert {run["status"] for run in history["runs"]} == {"completed"}
+    assert human_board["rows"][0]["identity"] == "Detective"
+    assert human_board["rows"][0]["sql_calls"] == 1
+    assert agent_board["rows"][0]["identity"] == "example/model"
+    assert agent_board["rows"][0]["total_tokens"] == 123
+    assert agent_board["rows"][0]["cost_usd"] == "0.0042"
+
+
+def test_results_connections_are_explicitly_closed(
+    tmp_path: Path,
+    monkeypatch: Any,
+) -> None:
+    paths = RuntimePaths.from_root(tmp_path / "runtime")
+    build_puzzle(0, paths, seed="connection-lifecycle-seed")
+    games = GameRepository(paths)
+    original_connect = sqlite3.connect
+    open_connections = 0
+
+    class TrackingConnection(sqlite3.Connection):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            nonlocal open_connections
+            super().__init__(*args, **kwargs)
+            open_connections += 1
+
+        def close(self) -> None:
+            nonlocal open_connections
+            if open_connections > 0:
+                open_connections -= 1
+            super().close()
+
+    def tracking_connect(*args: Any, **kwargs: Any) -> sqlite3.Connection:
+        kwargs["factory"] = TrackingConnection
+        return original_connect(*args, **kwargs)
+
+    monkeypatch.setattr(runs_module.sqlite3, "connect", tracking_connect)
+    runs = RunService(paths.results_database, games)
+    run = runs.create_run("human", display_name="Connection Test")
+    runs.list_history()
+    runs.leaderboard(0, "human", aggregation="best", ranking="time")
+    runs.snapshot(run["run_id"])
+    runs.stop_run(run["run_id"])
+
+    assert open_connections == 0

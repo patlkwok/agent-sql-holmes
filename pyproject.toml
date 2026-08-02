@@ -1,0 +1,40 @@
+[build-system]
+requires = ["hatchling>=1.27,<2"]
+build-backend = "hatchling.build"
+
+[project]
+name = "agent-sql-holmes"
+version = "0.1.0"
+description = "Local benchmark for human and LLM SQL mystery investigations"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.12"
+dependencies = [
+  "fastapi>=0.139,<0.140",
+  "httpx2>=2.7,<3",
+  "pydantic-settings>=2.14,<3",
+  "uvicorn[standard]>=0.51,<0.52",
+]
+
+[project.optional-dependencies]
+dev = [
+  "pytest>=8.4,<9",
+  "ruff>=0.12,<1",
+]
+
+[project.scripts]
+agent-sql-holmes = "agent_sql_holmes.__main__:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/agent_sql_holmes"]
+
+[tool.pytest.ini_options]
+addopts = "-q"
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP"]
