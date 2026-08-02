@@ -214,6 +214,29 @@ def test_failed_artifact_install_does_not_activate_partial_game(
     assert not runtime_paths.validation_report(1).exists()
 
 
+def test_controller_playthrough_failure_rejects_candidate(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    runtime_paths = RuntimePaths.from_root(tmp_path / "runtime")
+
+    def reject_controller(_database_path: Path, _manifest: PuzzleManifest) -> None:
+        raise PuzzleValidationError("synthetic controller failure")
+
+    monkeypatch.setattr(
+        generator_module,
+        "validate_controller_playthroughs",
+        reject_controller,
+    )
+
+    with pytest.raises(PuzzleValidationError, match="controller failure"):
+        build_puzzle(0, runtime_paths, seed="controller-rejected")
+
+    assert not runtime_paths.puzzle_database(0).exists()
+    assert not runtime_paths.game_manifest(0).exists()
+    assert not runtime_paths.active_game_file.exists()
+
+
 def test_stage_2_instructions_are_not_stored_in_gameplay_database(
     tmp_path: Path,
 ) -> None:

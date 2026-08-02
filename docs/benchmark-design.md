@@ -239,6 +239,8 @@ shown, but hidden chain-of-thought must not be requested, displayed, or stored.
 
 Presentation animation must not delay the evaluated agent. Timing is measured by
 the backend. Stored events may later be replayed at an arbitrary display speed.
+The browser stores only the opaque active run ID in session storage and resumes an
+interrupted view by requesting events after its last observed sequence.
 
 ## 7. Controlled SQL contract
 
@@ -252,6 +254,10 @@ The first release supports only the controlled-query benchmark:
 - query execution time is bounded;
 - multiple answer attempts are allowed up to a configured limit;
 - Stage 2 operations reject requests before Stage 1 succeeds.
+- SQL and answer requests carry stable request IDs. Replaying an identical request
+  is idempotent, while reusing its ID for different content is rejected.
+- Answer requests identify their intended stage so a delayed Stage 1 request cannot
+  be interpreted as a Stage 2 attempt.
 
 Humans and agents use identical SQL enforcement and accounting. The SQLite database
 remains immutable.

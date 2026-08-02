@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -254,3 +255,93 @@ def test_reshuffle_can_start_an_unranked_semantic_playthrough(
     assert run.json()["run_purpose"] == "semantic_validation"
     assert run.json()["rank_eligible"] is False
     assert leaderboard.json()["rows"] == []
+
+
+def test_active_run_discovery_incremental_events_and_clean_shutdown(
+    tmp_path: Path,
+) -> None:
+    runtime_root = tmp_path / "app-runtime"
+    app.state.runtime_root_override = runtime_root
+    try:
+        with TestClient(app) as client:
+            created = client.post(
+                "/api/runs/human",
+                json={"display_name": "Reconnect Me"},
+            ).json()
+            run_id = created["run_id"]
+            active = client.get("/api/runs/active")
+            client.post(
+                f"/api/runs/{run_id}/query",
+                json={"sql": "SELECT 1", "request_id": "reconnect-query"},
+            )
+            delta = client.get(
+                f"/api/runs/{run_id}/events",
+                params={"after_sequence": 2},
+            )
+    finally:
+        del app.state.runtime_root_override
+
+    assert active.status_code == 200
+    assert active.json()["runs"][0]["run_id"] == run_id
+    assert delta.status_code == 200
+    assert all(event["sequence"] > 2 for event in delta.json()["events"])
+    paths = RuntimePaths.from_root(runtime_root)
+    shutdown_run = RunService(paths.results_database, GameRepository(paths)).snapshot(run_id)
+    assert shutdown_run["termination_reason"] == "server_shutdown"
+    assert shutdown_run["events"][-1]["type"] == "run_failed"
+
+
+def test_history_filters_and_termination_distribution(tmp_path: Path) -> None:
+    runtime_root = tmp_path / "app-runtime"
+    app.state.runtime_root_override = runtime_root
+    try:
+        with TestClient(app) as client:
+            games: GameRepository = client.app.state.games
+            manifest = games.active_manifest()
+            alice = client.post(
+                "/api/runs/human",
+                json={"display_name": "Alice Investigator"},
+            ).json()
+            client.post(
+                f"/api/runs/{alice['run_id']}/answer",
+                json={
+                    "person_id": manifest.stage_1_answer,
+                    "stage": 1,
+                    "request_id": "alice-stage-1",
+                },
+            )
+            client.post(
+                f"/api/runs/{alice['run_id']}/answer",
+                json={
+                    "person_id": manifest.stage_2_answer,
+                    "stage": 2,
+                    "request_id": "alice-stage-2",
+                },
+            )
+            bob = client.post(
+                "/api/runs/human",
+                json={"display_name": "Bob Investigator"},
+            ).json()
+            client.post(f"/api/runs/{bob['run_id']}/stop")
+            started_date = datetime.now(UTC).date().isoformat()
+            filtered = client.get(
+                "/api/history",
+                params={
+                    "game_id": 0,
+                    "identity": "Alice",
+                    "participant_type": "human",
+                    "run_status": "completed",
+                    "started_from": started_date,
+                    "started_to": started_date,
+                },
+            )
+            all_history = client.get("/api/history", params={"game_id": 0})
+    finally:
+        del app.state.runtime_root_override
+
+    assert filtered.status_code == 200
+    assert filtered.json()["total"] == 1
+    assert filtered.json()["runs"][0]["display_name"] == "Alice Investigator"
+    distribution = all_history.json()["termination_distribution"]
+    assert {item["status"] for item in distribution} == {"completed", "failed"}
+    assert any(item["reason"] == "user_stopped" for item in distribution)

@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from datetime import date
 from pathlib import Path
 
 import httpx2
@@ -59,10 +61,13 @@ class AgentRunCreate(BaseModel):
 
 class SqlRequest(BaseModel):
     sql: str = Field(min_length=1, max_length=50_000)
+    request_id: str = Field(default_factory=lambda: uuid.uuid4().hex, min_length=1, max_length=120)
 
 
 class AnswerRequest(BaseModel):
     person_id: int
+    stage: int | None = Field(default=None, ge=1, le=2)
+    request_id: str = Field(default_factory=lambda: uuid.uuid4().hex, min_length=1, max_length=120)
 
 
 @asynccontextmanager
@@ -97,6 +102,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             task.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
+        app.state.runs.fail_all_active("server_shutdown")
 
 
 app = FastAPI(
@@ -234,6 +240,9 @@ async def get_history(
     game_id: int | None = None,
     participant_type: str | None = None,
     run_status: str | None = None,
+    identity: str | None = None,
+    started_from: date | None = None,
+    started_to: date | None = None,
 ) -> dict[str, object]:
     if participant_type not in {None, "human", "agent"}:
         raise HTTPException(status_code=422, detail="participant_type must be human or agent")
@@ -244,6 +253,9 @@ async def get_history(
         game_id=game_id,
         participant_type=participant_type,  # type: ignore[arg-type]
         run_status=run_status,
+        identity=identity,
+        started_from=started_from.isoformat() if started_from else None,
+        started_to=(f"{started_to.isoformat()}T23:59:59.999999" if started_to else None),
     )
 
 
@@ -367,6 +379,25 @@ async def start_agent_run(
     return _launch_reference_agent(request, model_id=model_id)
 
 
+@app.get("/api/runs/active", tags=["gameplay"])
+async def get_active_runs(request: Request) -> dict[str, object]:
+    runs: RunService = request.app.state.runs
+    return {"runs": runs.list_active_runs()}
+
+
+@app.get("/api/runs/{run_id}/events", tags=["gameplay"])
+async def get_run_events(
+    run_id: str,
+    request: Request,
+    after_sequence: int = 0,
+) -> dict[str, object]:
+    runs: RunService = request.app.state.runs
+    try:
+        return runs.events_after(run_id, after_sequence)
+    except (RunNotFoundError, RunConflictError, ValueError) as exc:
+        raise _run_http_error(exc) from exc
+
+
 @app.get("/api/runs/{run_id}", tags=["gameplay"])
 async def get_run(run_id: str, request: Request) -> dict[str, object]:
     runs: RunService = request.app.state.runs
@@ -384,7 +415,12 @@ async def query_run(
 ) -> dict[str, object]:
     runs: RunService = request.app.state.runs
     try:
-        return await run_in_threadpool(runs.execute_sql, run_id, query.sql)
+        return await run_in_threadpool(
+            runs.execute_sql,
+            run_id,
+            query.sql,
+            request_id=query.request_id,
+        )
     except (RunNotFoundError, RunConflictError) as exc:
         raise _run_http_error(exc) from exc
 
@@ -397,7 +433,12 @@ async def answer_run(
 ) -> dict[str, object]:
     runs: RunService = request.app.state.runs
     try:
-        result = runs.submit_answer(run_id, answer.person_id)
+        result = runs.submit_answer(
+            run_id,
+            answer.person_id,
+            stage=answer.stage,
+            request_id=answer.request_id,
+        )
     except (RunNotFoundError, RunConflictError) as exc:
         raise _run_http_error(exc) from exc
     return {
@@ -411,6 +452,9 @@ async def answer_run(
 async def stop_run(run_id: str, request: Request) -> dict[str, object]:
     runs: RunService = request.app.state.runs
     try:
+        task: asyncio.Task[None] | None = request.app.state.agent_tasks.get(run_id)
+        if task is not None and not task.done():
+            task.cancel()
         return runs.stop_run(run_id)
     except (RunNotFoundError, RunConflictError) as exc:
         raise _run_http_error(exc) from exc

@@ -143,6 +143,12 @@ Do not count:
 Each request may contain exactly one read-only SQLite statement. SQLite metadata
 queries are allowed and count as calls.
 
+Each SQL or answer operation includes a run-scoped request ID. An exact replay
+returns the already committed state without adding calls, attempts, or events. A
+request ID cannot be reused with different content. Answer operations also include
+the intended stage, and stale-stage requests are rejected without consuming an
+attempt.
+
 Record:
 
 - total, valid, and invalid calls;
@@ -301,6 +307,8 @@ The application persists an append-only structured stream including:
 
 Each event has a monotonic per-run sequence number so a spectator can reconnect,
 replay prior events, and resume live updates without changing evaluation timing.
+The active-run endpoint supports recovery when browser session state is missing;
+incremental event requests use an exclusive `after_sequence` cursor.
 
 ## 13. Fairness controls
 

@@ -658,7 +658,7 @@ def _validate_stage_2_interview(
             )
 
 
-def _canonical_parameters(plan: CasePlan) -> tuple[dict[str, str | int], dict[str, str | int]]:
+def canonical_parameters(plan: CasePlan) -> tuple[dict[str, str | int], dict[str, str | int]]:
     if plan.family == "employment-event":
         employment = _clue_values(plan, "employment_profile")
         event = _clue_values(plan, "event_presence")
@@ -727,7 +727,7 @@ def _validate_controlled_query_reachability(
     stage_1_candidates: tuple[int, ...],
     stage_2_candidates: tuple[int, ...],
 ) -> None:
-    stage_1_parameters, stage_2_parameters = _canonical_parameters(manifest.plan)
+    stage_1_parameters, stage_2_parameters = canonical_parameters(manifest.plan)
     stage_1_result = execute_readonly_sql(
         database_path,
         manifest.plan.canonical_stage_1_sql,

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -104,6 +105,74 @@ def test_queries_and_failures_are_counted_without_modifying_puzzle(
     assert rejected["metrics"]["invalid_sql_calls"] == 1
     assert rejected["events"][-1]["payload"]["ok"] is False
     assert database_path.read_bytes() == checksum_before
+
+
+def test_duplicate_sql_request_is_counted_and_executed_once(
+    run_environment: tuple[RunService, GameRepository],
+) -> None:
+    runs, _ = run_environment
+    run = runs.create_run("human", display_name="Idempotent Query")
+
+    first = runs.execute_sql(run["run_id"], "SELECT 1", request_id="same-query")
+    duplicate = runs.execute_sql(run["run_id"], "SELECT 1", request_id="same-query")
+
+    assert first["metrics"]["sql_calls"] == 1
+    assert duplicate["metrics"]["sql_calls"] == 1
+    assert sum(event["type"] == "sql_submitted" for event in duplicate["events"]) == 1
+    assert sum(event["type"] == "sql_completed" for event in duplicate["events"]) == 1
+    with pytest.raises(RunConflictError, match="different operation"):
+        runs.execute_sql(run["run_id"], "SELECT 2", request_id="same-query")
+
+
+def test_duplicate_and_concurrent_stage_one_answers_do_not_reach_stage_two(
+    run_environment: tuple[RunService, GameRepository],
+) -> None:
+    runs, games = run_environment
+    manifest = games.active_manifest()
+    run = runs.create_run("human", display_name="Idempotent Answer")
+
+    first = runs.submit_answer(
+        run["run_id"],
+        manifest.stage_1_answer,
+        stage=1,
+        request_id="stage-one",
+    )
+    duplicate = runs.submit_answer(
+        run["run_id"],
+        manifest.stage_1_answer,
+        stage=1,
+        request_id="stage-one",
+    )
+
+    assert first.correct is True
+    assert duplicate.correct is True
+    assert duplicate.snapshot["current_stage"] == 2
+    assert sum(event["type"] == "answer_evaluated" for event in duplicate.snapshot["events"]) == 1
+
+    second_run = runs.create_run("human", display_name="Concurrent Answer")
+
+    def submit(request_id: str) -> str:
+        try:
+            runs.submit_answer(
+                second_run["run_id"],
+                manifest.stage_1_answer,
+                stage=1,
+                request_id=request_id,
+            )
+            return "accepted"
+        except RunConflictError:
+            return "rejected"
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        outcomes = tuple(executor.map(submit, ("concurrent-a", "concurrent-b")))
+
+    concurrent_snapshot = runs.snapshot(second_run["run_id"])
+    assert sorted(outcomes) == ["accepted", "rejected"]
+    assert concurrent_snapshot["current_stage"] == 2
+    assert concurrent_snapshot["metrics"]["incorrect_attempts"] == 0
+    assert sum(
+        event["type"] == "answer_evaluated" for event in concurrent_snapshot["events"]
+    ) == 1
 
 
 def test_agent_run_is_read_only_to_external_gameplay_actions(
@@ -221,6 +290,38 @@ def test_terminal_run_rejects_a_changed_puzzle_database(
     assert result.completed is False
     assert result.snapshot["status"] == "failed"
     assert result.snapshot["termination_reason"] == "puzzle_integrity_error"
+
+
+def test_terminal_events_and_metric_reconciliation_are_specific(
+    run_environment: tuple[RunService, GameRepository],
+) -> None:
+    runs, _ = run_environment
+    stopped = runs.create_run("human", display_name="Stopped")
+    stopped_snapshot = runs.stop_run(stopped["run_id"])
+    assert stopped_snapshot["events"][-1]["type"] == "run_stopped"
+
+    exhausted = runs.create_run("human", display_name="Exhausted")
+    for attempt in range(3):
+        result = runs.submit_answer(
+            exhausted["run_id"],
+            -1,
+            stage=1,
+            request_id=f"wrong-{attempt}",
+        )
+    event_types = [event["type"] for event in result.snapshot["events"]]
+    assert "budget_warning" in event_types
+    assert event_types[-1] == "budget_exhausted"
+
+    queried = runs.create_run("human", display_name="Reconciled")
+    runs.execute_sql(queried["run_id"], "SELECT 1", request_id="reconcile-query")
+    with sqlite3.connect(runs._database) as connection:
+        connection.execute(
+            "UPDATE runs SET sql_calls = 99, sql_execution_ms = 0 WHERE run_id = ?",
+            (queried["run_id"],),
+        )
+    reconciled = runs.reconcile_run_metrics(queried["run_id"])
+    assert reconciled["metrics"]["sql_calls"] == 1
+    assert reconciled["metrics"]["sql_execution_ms"] > 0
 
 
 def test_results_connections_are_explicitly_closed(

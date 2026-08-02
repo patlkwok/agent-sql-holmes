@@ -20,6 +20,10 @@ The initial release provides:
 - separate human and agent leaderboards;
 - detailed local run history, model usage, and cost.
 
+Active games survive a browser refresh: the UI resumes the local run from its opaque
+run ID and replays events that occurred while the page was unavailable. Historical
+runs can be filtered by game, participant, player or model, outcome, and date.
+
 Docker, external agents, direct database access, arbitrary model-generated code, and
 hosted multi-user deployment are deferred.
 

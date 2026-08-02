@@ -253,6 +253,32 @@ async def run_reference_agent(
                 cost = Decimal(str(current["metrics"]["cost_usd"]))
             except InvalidOperation:
                 cost = Decimal()
+            if request_number >= int(MAX_MODEL_REQUESTS * 0.8):
+                runs.record_budget_warning(
+                    run_id,
+                    "model_requests",
+                    {"remaining": MAX_MODEL_REQUESTS - request_number},
+                )
+            if current["metrics"]["prompt_tokens"] >= int(MAX_PROMPT_TOKENS * 0.8):
+                runs.record_budget_warning(
+                    run_id,
+                    "prompt_tokens",
+                    {"used": int(current["metrics"]["prompt_tokens"])},
+                )
+            if current["metrics"]["completion_tokens"] >= int(
+                MAX_COMPLETION_TOKENS * 0.8
+            ):
+                runs.record_budget_warning(
+                    run_id,
+                    "completion_tokens",
+                    {"used": int(current["metrics"]["completion_tokens"])},
+                )
+            if cost >= MAX_COST_USD * Decimal("0.8"):
+                runs.record_budget_warning(
+                    run_id,
+                    "cost_usd",
+                    {"used": str(cost)},
+                )
             if current["metrics"]["total_tokens"] > MAX_TOTAL_TOKENS:
                 runs.fail_agent(run_id, "token_limit")
                 return
@@ -310,6 +336,7 @@ async def run_reference_agent(
                     run_id,
                     str(arguments["sql"]),
                     internal_agent=True,
+                    request_id=call.id,
                 )
                 observation = _latest_sql_payload(query_snapshot)
             elif call.name in {"submit_stage_1", "submit_stage_2"}:
@@ -325,6 +352,8 @@ async def run_reference_agent(
                         run_id,
                         int(arguments["person_id"]),
                         internal_agent=True,
+                        stage=expected_stage,
+                        request_id=call.id,
                     )
                     observation = {
                         "accepted": True,
@@ -347,7 +376,8 @@ async def run_reference_agent(
             messages.append(_tool_result_message(call.id, call.name, observation))
         runs.fail_agent(run_id, "model_request_limit")
     except RunConflictError:
-        return
+        if runs.snapshot(run_id)["status"] == "active":
+            runs.fail_agent(run_id, "agent_action_conflict")
     except httpx2.HTTPStatusError as exc:
         reason = (
             "openrouter_authentication"

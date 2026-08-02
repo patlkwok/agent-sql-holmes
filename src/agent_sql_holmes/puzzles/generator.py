@@ -7,6 +7,7 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+from agent_sql_holmes.puzzles.controller_validator import validate_controller_playthroughs
 from agent_sql_holmes.puzzles.models import GeneratedCase, PuzzleManifest
 from agent_sql_holmes.puzzles.plans.varied_cases import FAMILY_IDS, generate_case
 from agent_sql_holmes.puzzles.schema import GAMEPLAY_TABLES, SCHEMA_VERSION, create_schema
@@ -158,6 +159,7 @@ def build_puzzle(
                     raise PuzzleValidationError(
                         "The candidate repeats the previous game's structural fingerprint"
                     )
+                validate_controller_playthroughs(candidate_database, manifest)
             except PuzzleValidationError as exc:
                 last_validation_error = exc
                 continue

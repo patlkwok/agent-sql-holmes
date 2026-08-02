@@ -157,8 +157,11 @@ The backend emits events that the browser maps to shared UI components:
 Spectator controls may stop a run or navigate away. They may not modify the SQL or
 answer fields while the run is active.
 
-The browser reconnects using the last seen event sequence and replays missed events.
-UI rendering never blocks agent execution or changes measured completion time.
+The browser keeps only the opaque active run ID in session storage. On reload it
+recovers that run, or discovers the newest active local run when the session value is
+missing. It requests events after the last seen sequence, replays missed events, and
+resumes live metrics. UI rendering never blocks agent execution or changes measured
+completion time.
 
 ## 9. Failure handling
 

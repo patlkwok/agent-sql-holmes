@@ -4,7 +4,6 @@ import json
 import re
 from typing import Any
 
-from agent_sql_holmes.puzzles.generator import build_puzzle
 from agent_sql_holmes.puzzles.models import CasePlan, ClueSpec, PuzzleManifest
 from agent_sql_holmes.puzzles.schema import GAMEPLAY_TABLES
 from agent_sql_holmes.puzzles.validator import database_checksum
@@ -71,6 +70,8 @@ class GameRepository:
         except GameRepositoryError:
             if any(self.paths.state.glob("manifest_*.json")):
                 raise
+            from agent_sql_holmes.puzzles.generator import build_puzzle
+
             build_puzzle(0, self.paths)
             return self.active_manifest()
 

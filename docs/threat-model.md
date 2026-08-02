@@ -190,6 +190,7 @@ Controls:
 - per-run monotonic event sequence numbers;
 - transactional stage transitions and result finalization;
 - idempotent handling of duplicate submissions;
+- run-scoped request IDs bound to operation content and explicit answer stages;
 - metrics derived and reconciled from persisted events;
 - UI animation independent from runner execution.
 

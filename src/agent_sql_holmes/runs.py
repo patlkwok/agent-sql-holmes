@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sqlite3
@@ -150,6 +151,18 @@ class RunService:
                     FOREIGN KEY (run_id) REFERENCES runs(run_id) ON DELETE CASCADE
                 );
 
+                CREATE TABLE IF NOT EXISTS run_requests (
+                    run_id TEXT NOT NULL,
+                    request_id TEXT NOT NULL,
+                    operation TEXT NOT NULL,
+                    payload_hash TEXT NOT NULL,
+                    correct INTEGER,
+                    completed INTEGER,
+                    created_at TEXT NOT NULL,
+                    PRIMARY KEY (run_id, request_id),
+                    FOREIGN KEY (run_id) REFERENCES runs(run_id) ON DELETE CASCADE
+                );
+
                 CREATE INDEX IF NOT EXISTS idx_runs_game_participant
                     ON runs (game_id, participant_type, status);
                 """
@@ -250,6 +263,62 @@ class RunService:
         if row is None:
             raise RunNotFoundError("Run was not found")
         return row
+
+    @staticmethod
+    def _request_hash(operation: str, payload: dict[str, Any]) -> str:
+        encoded = json.dumps(
+            {"operation": operation, "payload": payload},
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode()
+        return hashlib.sha256(encoded).hexdigest()
+
+    def _existing_request(
+        self,
+        connection: sqlite3.Connection,
+        run_id: str,
+        request_id: str,
+        operation: str,
+        payload_hash: str,
+    ) -> sqlite3.Row | None:
+        existing = connection.execute(
+            "SELECT * FROM run_requests WHERE run_id = ? AND request_id = ?",
+            (run_id, request_id),
+        ).fetchone()
+        if existing is not None and (
+            existing["operation"] != operation or existing["payload_hash"] != payload_hash
+        ):
+            raise RunConflictError("The request ID was already used for a different operation")
+        return existing
+
+    def _record_request(
+        self,
+        connection: sqlite3.Connection,
+        run_id: str,
+        request_id: str,
+        operation: str,
+        payload_hash: str,
+        *,
+        correct: bool | None = None,
+        completed: bool | None = None,
+    ) -> None:
+        connection.execute(
+            """
+            INSERT INTO run_requests (
+                run_id, request_id, operation, payload_hash,
+                correct, completed, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                run_id,
+                request_id,
+                operation,
+                payload_hash,
+                None if correct is None else int(correct),
+                None if completed is None else int(completed),
+                _utc_now(),
+            ),
+        )
 
     def _limits(self, participant_type: ParticipantType) -> dict[str, int | str]:
         limits: dict[str, int | str] = {
@@ -438,6 +507,9 @@ class RunService:
         game_id: int | None = None,
         participant_type: ParticipantType | None = None,
         run_status: str | None = None,
+        identity: str | None = None,
+        started_from: str | None = None,
+        started_to: str | None = None,
         limit: int = 250,
     ) -> dict[str, Any]:
         conditions: list[str] = []
@@ -451,6 +523,15 @@ class RunService:
         if run_status is not None:
             conditions.append("status = ?")
             parameters.append(run_status)
+        if identity:
+            conditions.append("COALESCE(model_id, display_name) LIKE ?")
+            parameters.append(f"%{identity.strip()}%")
+        if started_from:
+            conditions.append("started_at >= ?")
+            parameters.append(started_from)
+        if started_to:
+            conditions.append("started_at <= ?")
+            parameters.append(started_to)
         where = f"WHERE {' AND '.join(conditions)}" if conditions else ""
         bounded_limit = min(max(limit, 1), 1_000)
         with self._connection() as connection:
@@ -470,7 +551,40 @@ class RunService:
                 """,
                 (*parameters, bounded_limit),
             ).fetchall()
-        return {"total": total, "runs": [self._summary(row) for row in rows]}
+            distribution_rows = connection.execute(
+                f"""
+                SELECT status, COALESCE(termination_reason, '') AS reason, COUNT(*) AS count
+                FROM runs
+                {where}
+                GROUP BY status, COALESCE(termination_reason, '')
+                ORDER BY status, reason
+                """,
+                parameters,
+            ).fetchall()
+        return {
+            "total": total,
+            "runs": [self._summary(row) for row in rows],
+            "termination_distribution": [
+                {
+                    "status": str(row["status"]),
+                    "reason": str(row["reason"]) or None,
+                    "count": int(row["count"]),
+                }
+                for row in distribution_rows
+            ],
+        }
+
+    def list_active_runs(self) -> list[dict[str, Any]]:
+        self.active_count()
+        with self._connection() as connection:
+            rows = connection.execute(
+                """
+                SELECT * FROM runs
+                WHERE status = 'active'
+                ORDER BY started_unix DESC, run_id DESC
+                """
+            ).fetchall()
+        return [self._summary(row) for row in rows]
 
     def leaderboard(
         self,
@@ -613,75 +727,112 @@ class RunService:
         sql: str,
         *,
         internal_agent: bool = False,
+        request_id: str | None = None,
     ) -> dict[str, Any]:
+        normalized_request_id = (request_id or uuid.uuid4().hex).strip()[:120]
+        if not normalized_request_id:
+            raise RunConflictError("A request ID cannot be empty")
+        payload_hash = self._request_hash("query", {"sql": sql})
         with self._lock, self._connection() as connection:
             row = self._run(connection, run_id)
-            self._require_active(connection, row)
-            if not internal_agent:
-                self._require_human_api(row)
-            if int(row["sql_calls"]) >= self.MAX_SQL_CALLS:
-                self._terminate_locked(connection, row, "sql_call_limit")
-                raise RunConflictError("The SQL-call limit has been reached")
-            game_id = int(row["game_id"])
-            connection.execute(
-                "UPDATE runs SET sql_calls = sql_calls + 1 WHERE run_id = ?",
-                (run_id,),
-            )
-            self._append_event(connection, run_id, "sql_submitted", {"sql": sql})
-
-        result_payload: dict[str, Any]
-        invalid = False
-        query_started = time.perf_counter()
-        try:
-            result = execute_readonly_sql(
-                self._games.paths.puzzle_database(game_id),
-                sql,
-                row_limit=250,
-                byte_limit=500_000,
-                timeout_seconds=2.0,
-            )
-            result_payload = {
-                "ok": True,
-                "columns": list(result.columns),
-                "rows": [list(result_row) for result_row in result.rows],
-                "row_count": len(result.rows),
-                "truncated": result.truncated,
-                "returned_bytes": result.returned_bytes,
-                "execution_ms": result.execution_ms,
-            }
-        except QueryError as exc:
-            invalid = True
-            category = (
-                "rejected"
-                if isinstance(exc, QueryRejectedError)
-                else "limit"
-                if isinstance(exc, QueryLimitError)
-                else "sql"
-            )
-            result_payload = {
-                "ok": False,
-                "error": str(exc),
-                "error_category": category,
-                "execution_ms": (time.perf_counter() - query_started) * 1_000,
-            }
-
-        with self._lock, self._connection() as connection:
-            self._run(connection, run_id)
-            connection.execute(
-                """
-                UPDATE runs
-                SET invalid_sql_calls = invalid_sql_calls + ?,
-                    sql_execution_ms = sql_execution_ms + ?
-                WHERE run_id = ?
-                """,
-                (int(invalid), float(result_payload["execution_ms"]), run_id),
-            )
-            self._append_event(
+            existing = self._existing_request(
                 connection,
                 run_id,
-                "sql_completed",
-                {"sql": sql, **result_payload},
+                normalized_request_id,
+                "query",
+                payload_hash,
             )
+            if existing is not None:
+                duplicate = True
+            else:
+                duplicate = False
+            if duplicate:
+                game_id = int(row["game_id"])
+            else:
+                self._require_active(connection, row)
+                if not internal_agent:
+                    self._require_human_api(row)
+                if int(row["sql_calls"]) >= self.MAX_SQL_CALLS:
+                    self._terminate_locked(connection, row, "sql_call_limit")
+                    raise RunConflictError("The SQL-call limit has been reached")
+                game_id = int(row["game_id"])
+                connection.execute(
+                    "UPDATE runs SET sql_calls = sql_calls + 1 WHERE run_id = ?",
+                    (run_id,),
+                )
+                remaining_sql_calls = self.MAX_SQL_CALLS - int(row["sql_calls"]) - 1
+                if remaining_sql_calls <= 10:
+                    self._record_budget_warning_locked(
+                        connection,
+                        run_id,
+                        "sql_calls",
+                        {"remaining": remaining_sql_calls},
+                    )
+                self._append_event(
+                    connection,
+                    run_id,
+                    "sql_submitted",
+                    {"sql": sql, "request_id": normalized_request_id},
+                )
+
+                result_payload: dict[str, Any]
+                invalid = False
+                query_started = time.perf_counter()
+                try:
+                    result = execute_readonly_sql(
+                        self._games.paths.puzzle_database(game_id),
+                        sql,
+                        row_limit=250,
+                        byte_limit=500_000,
+                        timeout_seconds=2.0,
+                    )
+                    result_payload = {
+                        "ok": True,
+                        "columns": list(result.columns),
+                        "rows": [list(result_row) for result_row in result.rows],
+                        "row_count": len(result.rows),
+                        "truncated": result.truncated,
+                        "returned_bytes": result.returned_bytes,
+                        "execution_ms": result.execution_ms,
+                    }
+                except QueryError as exc:
+                    invalid = True
+                    category = (
+                        "rejected"
+                        if isinstance(exc, QueryRejectedError)
+                        else "limit"
+                        if isinstance(exc, QueryLimitError)
+                        else "sql"
+                    )
+                    result_payload = {
+                        "ok": False,
+                        "error": str(exc),
+                        "error_category": category,
+                        "execution_ms": (time.perf_counter() - query_started) * 1_000,
+                    }
+
+                connection.execute(
+                    """
+                    UPDATE runs
+                    SET invalid_sql_calls = invalid_sql_calls + ?,
+                        sql_execution_ms = sql_execution_ms + ?
+                    WHERE run_id = ?
+                    """,
+                    (int(invalid), float(result_payload["execution_ms"]), run_id),
+                )
+                self._append_event(
+                    connection,
+                    run_id,
+                    "sql_completed",
+                    {"sql": sql, "request_id": normalized_request_id, **result_payload},
+                )
+                self._record_request(
+                    connection,
+                    run_id,
+                    normalized_request_id,
+                    "query",
+                    payload_hash,
+                )
         return self.snapshot(run_id)
 
     def submit_answer(
@@ -690,63 +841,67 @@ class RunService:
         person_id: int,
         *,
         internal_agent: bool = False,
+        stage: int | None = None,
+        request_id: str | None = None,
     ) -> AnswerResult:
+        normalized_request_id = (request_id or uuid.uuid4().hex).strip()[:120]
+        if not normalized_request_id:
+            raise RunConflictError("A request ID cannot be empty")
+        if stage not in {None, 1, 2}:
+            raise RunConflictError("Answer stage must be 1 or 2")
+        payload_hash = self._request_hash(
+            "answer",
+            {"stage": stage, "person_id": person_id},
+        )
         with self._lock, self._connection() as connection:
             row = self._run(connection, run_id)
-            self._require_active(connection, row)
-            if not internal_agent:
-                self._require_human_api(row)
-            stage = int(row["current_stage"])
-            manifest = self._games.load_manifest(int(row["game_id"]))
-            expected = manifest.stage_1_answer if stage == 1 else manifest.stage_2_answer
-            correct = person_id == expected
-            self._append_event(
+            existing = self._existing_request(
                 connection,
                 run_id,
-                "answer_evaluated",
-                {
-                    "stage": stage,
-                    "person_id": person_id,
-                    "correct": correct,
-                },
+                normalized_request_id,
+                "answer",
+                payload_hash,
             )
-
-            if correct and stage == 1:
-                now = time.time()
-                connection.execute(
-                    """
-                    UPDATE runs
-                    SET current_stage = 2,
-                        stage_1_completed_at = ?,
-                        stage_1_completed_unix = ?
-                    WHERE run_id = ?
-                    """,
-                    (_utc_now(), now, run_id),
+            if existing is not None:
+                correct = bool(existing["correct"])
+                completed = bool(existing["completed"])
+            else:
+                self._require_active(connection, row)
+                if not internal_agent:
+                    self._require_human_api(row)
+                current_stage = int(row["current_stage"])
+                requested_stage = stage or current_stage
+                if requested_stage != current_stage:
+                    raise RunConflictError(
+                        f"Stage {requested_stage} is no longer available for this run"
+                    )
+                manifest = self._games.load_manifest(int(row["game_id"]))
+                expected = (
+                    manifest.stage_1_answer
+                    if current_stage == 1
+                    else manifest.stage_2_answer
                 )
+                correct = person_id == expected
                 self._append_event(
                     connection,
                     run_id,
-                    "stage_2_unlocked",
-                    {"stage": 2},
+                    "answer_evaluated",
+                    {
+                        "stage": current_stage,
+                        "person_id": person_id,
+                        "correct": correct,
+                        "request_id": normalized_request_id,
+                    },
                 )
-            elif correct:
-                now = time.time()
-                try:
-                    checksum_valid = self._games.verify_database(
-                        int(row["game_id"]),
-                        str(row["database_checksum"]),
-                    )
-                except GameRepositoryError:
-                    checksum_valid = False
-                if not checksum_valid:
-                    self._terminate_locked(connection, row, "puzzle_integrity_error")
-                else:
+
+                if correct and current_stage == 1:
+                    now = time.time()
                     connection.execute(
                         """
                         UPDATE runs
-                        SET status = 'completed',
-                            completed_at = ?,
-                            completed_unix = ?
+                        SET current_stage = 2,
+                            stage_1_completed_at = ?,
+                            stage_1_completed_unix = ?
                         WHERE run_id = ?
                         """,
                         (_utc_now(), now, run_id),
@@ -754,24 +909,72 @@ class RunService:
                     self._append_event(
                         connection,
                         run_id,
-                        "run_completed",
-                        {"database_checksum_verified": True},
+                        "stage_2_unlocked",
+                        {"stage": 2},
                     )
-            else:
-                column = "incorrect_stage_1" if stage == 1 else "incorrect_stage_2"
-                connection.execute(
-                    f"UPDATE runs SET {column} = {column} + 1 WHERE run_id = ?",
-                    (run_id,),
+                elif correct:
+                    now = time.time()
+                    try:
+                        checksum_valid = self._games.verify_database(
+                            int(row["game_id"]),
+                            str(row["database_checksum"]),
+                        )
+                    except GameRepositoryError:
+                        checksum_valid = False
+                    if not checksum_valid:
+                        self._terminate_locked(connection, row, "puzzle_integrity_error")
+                    else:
+                        self._reconcile_metrics_locked(connection, run_id)
+                        connection.execute(
+                            """
+                            UPDATE runs
+                            SET status = 'completed',
+                                completed_at = ?,
+                                completed_unix = ?
+                            WHERE run_id = ?
+                            """,
+                            (_utc_now(), now, run_id),
+                        )
+                        self._append_event(
+                            connection,
+                            run_id,
+                            "run_completed",
+                            {"database_checksum_verified": True},
+                        )
+                else:
+                    column = (
+                        "incorrect_stage_1" if current_stage == 1 else "incorrect_stage_2"
+                    )
+                    connection.execute(
+                        f"UPDATE runs SET {column} = {column} + 1 WHERE run_id = ?",
+                        (run_id,),
+                    )
+                    updated = self._run(connection, run_id)
+                    attempts = int(updated[column])
+                    if attempts >= self.MAX_ANSWER_ATTEMPTS_PER_STAGE:
+                        self._terminate_locked(connection, updated, "answer_attempt_limit")
+                    elif attempts == self.MAX_ANSWER_ATTEMPTS_PER_STAGE - 1:
+                        self._record_budget_warning_locked(
+                            connection,
+                            run_id,
+                            f"stage_{current_stage}_answer_attempts",
+                            {"remaining": 1},
+                        )
+                completed = self._run(connection, run_id)["status"] == "completed"
+                self._record_request(
+                    connection,
+                    run_id,
+                    normalized_request_id,
+                    "answer",
+                    payload_hash,
+                    correct=correct,
+                    completed=completed,
                 )
-                updated = self._run(connection, run_id)
-                attempts = int(updated[column])
-                if attempts >= self.MAX_ANSWER_ATTEMPTS_PER_STAGE:
-                    self._terminate_locked(connection, updated, "answer_attempt_limit")
 
         snapshot = self.snapshot(run_id)
         return AnswerResult(
             correct=correct,
-            completed=snapshot["status"] == "completed",
+            completed=completed,
             snapshot=snapshot,
         )
 
@@ -797,7 +1000,45 @@ class RunService:
     ) -> None:
         with self._lock, self._connection() as connection:
             self._run(connection, run_id)
+            if event_type == "model_request_started":
+                connection.execute(
+                    "UPDATE runs SET model_requests = model_requests + 1 WHERE run_id = ?",
+                    (run_id,),
+                )
             self._append_event(connection, run_id, event_type, payload)
+
+    def record_budget_warning(
+        self,
+        run_id: str,
+        budget: str,
+        details: dict[str, int | str],
+    ) -> None:
+        with self._lock, self._connection() as connection:
+            self._run(connection, run_id)
+            self._record_budget_warning_locked(connection, run_id, budget, details)
+
+    def _record_budget_warning_locked(
+        self,
+        connection: sqlite3.Connection,
+        run_id: str,
+        budget: str,
+        details: dict[str, int | str],
+    ) -> None:
+        existing_rows = connection.execute(
+            """
+            SELECT payload_json FROM run_events
+            WHERE run_id = ? AND event_type = 'budget_warning'
+            """,
+            (run_id,),
+        ).fetchall()
+        if any(json.loads(row[0]).get("budget") == budget for row in existing_rows):
+            return
+        self._append_event(
+            connection,
+            run_id,
+            "budget_warning",
+            {"budget": budget, **details},
+        )
 
     def add_model_usage(self, run_id: str, usage: dict[str, int | str]) -> None:
         cost = Decimal(str(usage.get("cost_usd", "0")))
@@ -807,8 +1048,7 @@ class RunService:
             connection.execute(
                 """
                 UPDATE runs
-                SET model_requests = model_requests + 1,
-                    prompt_tokens = prompt_tokens + ?,
+                SET prompt_tokens = prompt_tokens + ?,
                     completion_tokens = completion_tokens + ?,
                     reasoning_tokens = reasoning_tokens + ?,
                     cached_tokens = cached_tokens + ?,
@@ -840,6 +1080,80 @@ class RunService:
                 },
             )
 
+    def _reconcile_metrics_locked(
+        self,
+        connection: sqlite3.Connection,
+        run_id: str,
+    ) -> None:
+        event_rows = connection.execute(
+            "SELECT event_type, payload_json FROM run_events WHERE run_id = ? ORDER BY sequence",
+            (run_id,),
+        ).fetchall()
+        sql_calls = 0
+        invalid_sql_calls = 0
+        sql_execution_ms = 0.0
+        incorrect_stage_1 = 0
+        incorrect_stage_2 = 0
+        model_requests = 0
+        usage_totals = {
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "reasoning_tokens": 0,
+            "cached_tokens": 0,
+            "total_tokens": 0,
+        }
+        cost_usd = Decimal()
+        for event in event_rows:
+            event_type = str(event["event_type"])
+            payload = json.loads(str(event["payload_json"]))
+            if event_type == "sql_submitted":
+                sql_calls += 1
+            elif event_type == "sql_completed":
+                invalid_sql_calls += int(payload.get("ok") is not True)
+                sql_execution_ms += float(payload.get("execution_ms", 0))
+            elif event_type == "answer_evaluated" and payload.get("correct") is False:
+                if int(payload.get("stage", 0)) == 1:
+                    incorrect_stage_1 += 1
+                elif int(payload.get("stage", 0)) == 2:
+                    incorrect_stage_2 += 1
+            elif event_type == "model_request_started":
+                model_requests += 1
+            elif event_type == "model_usage":
+                for field in usage_totals:
+                    usage_totals[field] += int(payload.get(field, 0))
+                cost_usd += Decimal(str(payload.get("cost_usd", "0")))
+        connection.execute(
+            """
+            UPDATE runs
+            SET sql_calls = ?, invalid_sql_calls = ?, sql_execution_ms = ?,
+                incorrect_stage_1 = ?, incorrect_stage_2 = ?, model_requests = ?,
+                prompt_tokens = ?, completion_tokens = ?, reasoning_tokens = ?,
+                cached_tokens = ?, total_tokens = ?, cost_usd = ?
+            WHERE run_id = ?
+            """,
+            (
+                sql_calls,
+                invalid_sql_calls,
+                sql_execution_ms,
+                incorrect_stage_1,
+                incorrect_stage_2,
+                model_requests,
+                usage_totals["prompt_tokens"],
+                usage_totals["completion_tokens"],
+                usage_totals["reasoning_tokens"],
+                usage_totals["cached_tokens"],
+                usage_totals["total_tokens"],
+                str(cost_usd),
+                run_id,
+            ),
+        )
+
+    def reconcile_run_metrics(self, run_id: str) -> dict[str, Any]:
+        with self._lock, self._connection() as connection:
+            self._run(connection, run_id)
+            self._reconcile_metrics_locked(connection, run_id)
+        return self.snapshot(run_id)
+
     def _terminate_locked(
         self,
         connection: sqlite3.Connection,
@@ -857,6 +1171,7 @@ class RunService:
             checksum_valid = False
         if not checksum_valid:
             reason = "puzzle_integrity_error"
+        self._reconcile_metrics_locked(connection, str(row["run_id"]))
         connection.execute(
             """
             UPDATE runs
@@ -868,10 +1183,18 @@ class RunService:
             """,
             (_utc_now(), time.time(), reason, row["run_id"]),
         )
+        if reason == "user_stopped":
+            event_type = "run_stopped"
+        elif reason == "wall_clock_timeout":
+            event_type = "run_timed_out"
+        elif reason.endswith("_limit"):
+            event_type = "budget_exhausted"
+        else:
+            event_type = "run_failed"
         self._append_event(
             connection,
             str(row["run_id"]),
-            "run_failed",
+            event_type,
             {"reason": reason},
         )
 
@@ -886,6 +1209,14 @@ class RunService:
         with self._lock, self._connection() as connection:
             row = self._run(connection, run_id)
             self._terminate_locked(connection, row, reason[:80])
+
+    def fail_all_active(self, reason: str = "server_shutdown") -> None:
+        with self._lock, self._connection() as connection:
+            active_rows = connection.execute(
+                "SELECT * FROM runs WHERE status = 'active'"
+            ).fetchall()
+            for row in active_rows:
+                self._terminate_locked(connection, row, reason[:80])
 
     def snapshot(self, run_id: str) -> dict[str, Any]:
         with self._lock, self._connection() as connection:
@@ -963,3 +1294,13 @@ class RunService:
             },
             "events": events,
         }
+
+    def events_after(self, run_id: str, after_sequence: int) -> dict[str, Any]:
+        if after_sequence < 0:
+            raise ValueError("after_sequence must be non-negative")
+        snapshot = self.snapshot(run_id)
+        events = [
+            event for event in snapshot["events"] if int(event["sequence"]) > after_sequence
+        ]
+        public_run = {key: value for key, value in snapshot.items() if key != "events"}
+        return {"run": public_run, "events": events}

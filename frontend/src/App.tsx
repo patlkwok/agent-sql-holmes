@@ -23,6 +23,8 @@ type GameSummary = {
   active_runs: number;
 };
 
+type HistoricalGame = Omit<GameSummary, "active_runs">;
+
 type LeaderboardRow = {
   rank: number;
   identity: string;
@@ -99,7 +101,13 @@ type RunSnapshot = {
   events: RunEvent[];
 };
 
+type RunEventResponse = {
+  run: Omit<RunSnapshot, "events">;
+  events: RunEvent[];
+};
+
 const CLEAR_HISTORY_PHRASE = "CLEAR ALL HISTORY";
+const ACTIVE_RUN_STORAGE_KEY = "agent-sql-holmes.active-run-id";
 
 async function apiJson<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(path, {
@@ -165,7 +173,7 @@ function LeaderboardPreview({
     <section className="leaderboard-card" aria-labelledby={`${title}-heading`}>
       <div className="leaderboard-heading">
         <div>
-        <p className="eyebrow">Current game</p>
+        <p className="eyebrow">Game #{gameId}</p>
         <h2 id={`${title}-heading`}>{title}</h2>
         </div>
         <div className="leaderboard-controls">
@@ -497,14 +505,29 @@ function GamePage({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [feedback, setFeedback] = useState("");
+  const lastEventSequence = run.events.at(-1)?.sequence ?? 0;
 
   useEffect(() => {
     if (run.status !== "active") {
+      window.sessionStorage.removeItem(ACTIVE_RUN_STORAGE_KEY);
       return;
     }
     const timer = window.setInterval(() => {
-      void apiJson<RunSnapshot>(`/api/runs/${run.run_id}`)
-        .then(setRun)
+      void apiJson<RunEventResponse>(
+        `/api/runs/${run.run_id}/events?after_sequence=${lastEventSequence}`,
+      )
+        .then((response) => {
+          setRun((current) => {
+            const knownSequence = current.events.at(-1)?.sequence ?? 0;
+            const newEvents = response.events.filter(
+              (event) => event.sequence > knownSequence,
+            );
+            return {
+              ...response.run,
+              events: [...current.events, ...newEvents],
+            };
+          });
+        })
         .catch((pollError: unknown) => {
           setError(
             pollError instanceof Error ? pollError.message : "Could not refresh run.",
@@ -512,7 +535,7 @@ function GamePage({
         });
     }, 900);
     return () => window.clearInterval(timer);
-  }, [run.run_id, run.status]);
+  }, [lastEventSequence, run.run_id, run.status]);
 
   const latestQuery = useMemo(
     () =>
@@ -552,7 +575,7 @@ function GamePage({
       setRun(
         await apiJson<RunSnapshot>(`/api/runs/${run.run_id}/query`, {
           method: "POST",
-          body: JSON.stringify({ sql }),
+          body: JSON.stringify({ sql, request_id: crypto.randomUUID() }),
         }),
       );
     } catch (queryError) {
@@ -578,8 +601,12 @@ function GamePage({
         completed: boolean;
         run: RunSnapshot;
       }>(`/api/runs/${run.run_id}/answer`, {
-        method: "POST",
-        body: JSON.stringify({ person_id: personId }),
+          method: "POST",
+          body: JSON.stringify({
+            person_id: personId,
+            stage: run.current_stage,
+            request_id: crypto.randomUUID(),
+          }),
       });
       setRun(response.run);
       setAnswer("");
@@ -800,22 +827,56 @@ function GamePage({
 
 function HistoryPage({ closeHistory }: { closeHistory: () => void }) {
   const [runs, setRuns] = useState<RunSummary[]>([]);
+  const [games, setGames] = useState<HistoricalGame[]>([]);
+  const [gameId, setGameId] = useState("");
   const [participant, setParticipant] = useState("");
   const [status, setStatus] = useState("");
+  const [identity, setIdentity] = useState("");
+  const [startedFrom, setStartedFrom] = useState("");
+  const [startedTo, setStartedTo] = useState("");
+  const [terminationDistribution, setTerminationDistribution] = useState<
+    { status: string; reason: string | null; count: number }[]
+  >([]);
   const [selected, setSelected] = useState<RunSnapshot | null>(null);
   const [error, setError] = useState("");
 
   useEffect(() => {
+    void apiJson<{ games: HistoricalGame[] }>("/api/games")
+      .then((response) => setGames(response.games))
+      .catch(() => undefined);
+  }, []);
+
+  useEffect(() => {
     const query = new URLSearchParams();
+    if (gameId) {
+      query.set("game_id", gameId);
+    }
     if (participant) {
       query.set("participant_type", participant);
     }
     if (status) {
       query.set("run_status", status);
     }
-    void apiJson<{ runs: RunSummary[] }>(`/api/history?${query}`)
+    if (identity.trim()) {
+      query.set("identity", identity.trim());
+    }
+    if (startedFrom) {
+      query.set("started_from", startedFrom);
+    }
+    if (startedTo) {
+      query.set("started_to", startedTo);
+    }
+    void apiJson<{
+      runs: RunSummary[];
+      termination_distribution: {
+        status: string;
+        reason: string | null;
+        count: number;
+      }[];
+    }>(`/api/history?${query}`)
       .then((response) => {
         setRuns(response.runs);
+        setTerminationDistribution(response.termination_distribution);
         setError("");
       })
       .catch((loadError: unknown) => {
@@ -823,7 +884,7 @@ function HistoryPage({ closeHistory }: { closeHistory: () => void }) {
           loadError instanceof Error ? loadError.message : "Could not load history.",
         );
       });
-  }, [participant, status]);
+  }, [gameId, identity, participant, startedFrom, startedTo, status]);
 
   async function showRun(runId: string) {
     try {
@@ -854,6 +915,17 @@ function HistoryPage({ closeHistory }: { closeHistory: () => void }) {
       </header>
       <section className="history-filters" aria-label="History filters">
         <label>
+          Game
+          <select value={gameId} onChange={(event) => setGameId(event.target.value)}>
+            <option value="">All games</option>
+            {games.map((game) => (
+              <option key={game.game_id} value={game.game_id}>
+                Game #{game.game_id}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label>
           Participant
           <select value={participant} onChange={(event) => setParticipant(event.target.value)}>
             <option value="">All</option>
@@ -870,11 +942,48 @@ function HistoryPage({ closeHistory }: { closeHistory: () => void }) {
             <option value="active">Active</option>
           </select>
         </label>
+        <label>
+          Player or model
+          <input
+            value={identity}
+            onChange={(event) => setIdentity(event.target.value)}
+            placeholder="Contains…"
+          />
+        </label>
+        <label>
+          From
+          <input
+            type="date"
+            value={startedFrom}
+            onChange={(event) => setStartedFrom(event.target.value)}
+          />
+        </label>
+        <label>
+          Through
+          <input
+            type="date"
+            value={startedTo}
+            onChange={(event) => setStartedTo(event.target.value)}
+          />
+        </label>
       </section>
       {error && (
         <div className="notice notice-error" role="alert">
           {error}
         </div>
+      )}
+      {terminationDistribution.length > 0 && (
+        <section className="history-card" aria-label="Outcome summary">
+          <p className="eyebrow">Matching outcomes</p>
+          <div className="metric-strip">
+            {terminationDistribution.map((item) => (
+              <span key={`${item.status}:${item.reason ?? "success"}`}>
+                <strong>{item.count}</strong>{" "}
+                {item.reason ? item.reason.replaceAll("_", " ") : item.status}
+              </span>
+            ))}
+          </div>
+        </section>
       )}
       <section className="history-card">
         {runs.length === 0 ? (
@@ -1353,6 +1462,45 @@ export function App() {
   const [error, setError] = useState("");
 
   useEffect(() => {
+    let active = true;
+
+    async function restoreRun() {
+      let runId = window.sessionStorage.getItem(ACTIVE_RUN_STORAGE_KEY);
+      if (!runId) {
+        try {
+          const response = await apiJson<{ runs: RunSummary[] }>("/api/runs/active");
+          runId = response.runs[0]?.run_id ?? null;
+        } catch {
+          return;
+        }
+      }
+      if (!runId) {
+        return;
+      }
+      try {
+        const restored = await apiJson<RunSnapshot>(`/api/runs/${runId}`);
+        if (!active) {
+          return;
+        }
+        setRun(restored);
+        setPage("game");
+        if (restored.status === "active") {
+          window.sessionStorage.setItem(ACTIVE_RUN_STORAGE_KEY, restored.run_id);
+        } else {
+          window.sessionStorage.removeItem(ACTIVE_RUN_STORAGE_KEY);
+        }
+      } catch {
+        window.sessionStorage.removeItem(ACTIVE_RUN_STORAGE_KEY);
+      }
+    }
+
+    void restoreRun();
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  useEffect(() => {
     void apiJson<GameSummary>("/api/game")
       .then((loadedGame) => {
         setGame(loadedGame);
@@ -1385,6 +1533,7 @@ export function App() {
         method: "POST",
         body: JSON.stringify({ display_name: displayName }),
       });
+      window.sessionStorage.setItem(ACTIVE_RUN_STORAGE_KEY, created.run_id);
       setRun(created);
       setPage("game");
     } catch (startError) {
@@ -1404,6 +1553,7 @@ export function App() {
         method: "POST",
         body: JSON.stringify({ model_id: modelId }),
       });
+      window.sessionStorage.setItem(ACTIVE_RUN_STORAGE_KEY, created.run_id);
       setRun(created);
       setPage("game");
       return true;
@@ -1450,7 +1600,15 @@ export function App() {
     return <SettingsPage closeSettings={() => setPage("home")} />;
   }
   if (page === "game" && run) {
-    return <GamePage initialRun={run} leaveGame={() => setPage("home")} />;
+    return (
+      <GamePage
+        initialRun={run}
+        leaveGame={() => {
+          window.sessionStorage.removeItem(ACTIVE_RUN_STORAGE_KEY);
+          setPage("home");
+        }}
+      />
+    );
   }
   if (page === "history") {
     return <HistoryPage closeHistory={() => setPage("home")} />;

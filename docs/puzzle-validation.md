@@ -118,8 +118,10 @@ application contracts, never through a private database shortcut:
 9. require successful completion.
 
 Repeat the contract test using the reference-agent action schemas. Both controllers
-must reach the same evidence, results, answers, and stage transitions. This proves
-interface reachability; it does not attempt to predict an individual human's skill.
+run inside a temporary candidate-only runtime, must reach the same evidence,
+results, answers, and stage transitions, and are deleted before activation. They
+never enter user history or leaderboards. This proves interface reachability; it
+does not attempt to predict an individual human's skill.
 
 ### 3.5 Rendered-language consistency
 
@@ -168,7 +170,8 @@ Every generated plan has a normalized fingerprint containing:
 Validation rejects:
 
 - a candidate with the same fingerprint as the immediately previous game;
-- a candidate below the configured structural-distance threshold;
+- a candidate whose normalized fingerprint is not distinct under the
+  `standard-v1` adjacent-game threshold;
 - a release seed suite that does not exercise every first-release plan family;
 - a suite whose normalized canonical SQL signatures collapse to one reusable
   strategy.
